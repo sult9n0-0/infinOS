@@ -8,10 +8,20 @@ BOARD_DIR := $(MICROKIT_SDK)/board/$(MICROKIT_BOARD)/$(MICROKIT_CONFIG)
 CC := clang -target aarch64-none-elf
 LD := ld.lld
 
+WAMR_DIR := third_party/wasm-micro-runtime
+WAMR_BUILD_DIR := $(WAMR_DIR)/build-infinos
+WAMR_ARCHIVE := $(WAMR_BUILD_DIR)/libiwasm.a
+PICOLIBC_LIB_DIR ?= /usr/lib/picolibc/aarch64-linux-gnu/lib
+LIBGCC ?= /usr/lib/gcc-cross/aarch64-linux-gnu/15/libgcc.a
+WAMR_BUILD_JOBS ?= 2
+
+WAMR_INCLUDES := -I$(WAMR_DIR)/core/iwasm/include \
+                 -I$(WAMR_DIR)/core/shared/platform/include
+
 CFLAGS := -c -nostdlib -ffreestanding -g -O2 -Wall -Wextra -Werror \
           -mstrict-align -I$(BOARD_DIR)/include -Iinterfaces
 LDFLAGS := -L$(BOARD_DIR)/lib
-LIBS := -lmicrokit -Tmicrokit.ld
+LIBS := -lmicrokit -T$(BOARD_DIR)/lib/microkit.ld
 
 all: $(BUILD_DIR)/loader.img
 
@@ -36,7 +46,20 @@ $(BUILD_DIR)/monitor.o: components/monitor/monitor.c | $(BUILD_DIR)
 $(BUILD_DIR)/monitor.elf: $(BUILD_DIR)/monitor.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
-$(BUILD_DIR)/loader.img: $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/monitor.elf system/infinos.system
+$(WAMR_ARCHIVE):
+	cmake -S $(WAMR_DIR) -B $(WAMR_BUILD_DIR) -DWAMR_BUILD_LIBC_BUILTIN=0
+	cmake --build $(WAMR_BUILD_DIR) --target vmlib -j$(WAMR_BUILD_JOBS)
+
+$(BUILD_DIR)/wasm.o: components/wasm/wasm.c $(WAMR_ARCHIVE) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(WAMR_INCLUDES) $< -o $@
+
+$(BUILD_DIR)/wasm.elf: $(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE)
+	$(LD) --gc-sections $(LDFLAGS) -L$(PICOLIBC_LIB_DIR) \
+		-T$(BOARD_DIR)/lib/microkit.ld \
+		$(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE) \
+		-lmicrokit -lc -lm $(LIBGCC) -o $@
+
+$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/monitor.elf system/infinos.system
 	$(MICROKIT_SDK)/bin/microkit system/infinos.system \
 		--search-path $(BUILD_DIR) \
 		--board $(MICROKIT_BOARD) \
