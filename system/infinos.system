@@ -3,14 +3,18 @@
     <memory_region name="wasm_memory" size="0x100_0000"/>
     <!-- WebAssembly linear-memory arena: 64 MiB -->
     <memory_region name="wasm_linear_memory" size="0x400_0000"/>
+    <!-- Shared transfer buffer; object-store backing memory stays private. -->
+    <memory_region name="object_store_staging" size="0x10000"/>
     <domains>
         <domain name="monitor" id="0"/>
         <domain name="control" id="1"/>
         <domain name="worker" id="2"/>
         <domain name="observer" id="3"/>
         <domain name="wasm" id="4"/>
+        <domain name="object_store" id="5"/>
         <domain_schedule>
             <schedule_entry domain="worker" duration="8000 us"/>
+            <schedule_entry domain="object_store" duration="4000 us"/>
             <schedule_entry domain="control" duration="8000 us"/>
             <schedule_entry domain="monitor" duration="4000 us"/>
             <schedule_entry domain="observer" duration="4000 us"/>
@@ -21,10 +25,16 @@
 
     <protection_domain name="control" domain="control" priority="99">
         <program_image path="control.elf"/>
+        <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="worker" domain="worker" priority="100" passive="true">
         <program_image path="worker.elf"/>
+    </protection_domain>
+
+    <protection_domain name="object_store" domain="object_store" priority="100" passive="true" stack_size="0x10000">
+        <program_image path="object_store.elf"/>
+        <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="wasm" domain="wasm" priority="90" stack_size="0x10000">
@@ -40,5 +50,10 @@
     <channel>
         <end pd="control" id="0" pp="true"/>
         <end pd="worker" id="0"/>
+    </channel>
+
+    <channel>
+        <end pd="control" id="1" pp="true"/>
+        <end pd="object_store" id="0"/>
     </channel>
 </system>

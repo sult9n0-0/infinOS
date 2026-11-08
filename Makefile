@@ -40,6 +40,18 @@ $(BUILD_DIR)/control.elf: $(BUILD_DIR)/control.o
 $(BUILD_DIR)/worker.elf: $(BUILD_DIR)/worker.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
+$(BUILD_DIR)/object_store_server.o: components/object_store/server.c interfaces/object_store.h interfaces/object_store_protocol.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD_DIR)/object_store_core.o: components/object_store/object_store.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD_DIR)/sha256.o: components/object_store/sha256.c interfaces/sha256.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD_DIR)/object_store.elf: $(BUILD_DIR)/object_store_server.o $(BUILD_DIR)/object_store_core.o $(BUILD_DIR)/sha256.o
+	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
+
 $(BUILD_DIR)/monitor.o: components/monitor/monitor.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -59,7 +71,7 @@ $(BUILD_DIR)/wasm.elf: $(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE)
 		$(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE) \
 		-lmicrokit -lc -lm $(LIBGCC) -o $@
 
-$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/monitor.elf system/infinos.system
+$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/object_store.elf $(BUILD_DIR)/monitor.elf system/infinos.system
 	$(MICROKIT_SDK)/bin/microkit system/infinos.system \
 		--search-path $(BUILD_DIR) \
 		--board $(MICROKIT_BOARD) \
@@ -76,8 +88,16 @@ HOST_CC := gcc
 $(BUILD_DIR)/test_task_validation: tests/unit/test_task_validation.c interfaces/task_validation.h interfaces/task_protocol.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces $< -o $@
 
-test: $(BUILD_DIR)/test_task_validation test-security
+$(BUILD_DIR)/test_sha256: tests/unit/test_sha256.c components/object_store/sha256.c interfaces/sha256.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c tests/unit/test_sha256.c -o $@
+
+$(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
+
+test: $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security
 	./$(BUILD_DIR)/test_task_validation
+	./$(BUILD_DIR)/test_sha256
+	./$(BUILD_DIR)/test_object_store
 
 
 test-security:
