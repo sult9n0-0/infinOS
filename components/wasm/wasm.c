@@ -5,21 +5,49 @@
 #define WASM_HEAP_BASE 0x4000000UL
 #define WASM_HEAP_SIZE 0x1000000U
 
-#define WASM_STACK_SIZE (16U * 1024U)
-#define WASM_MODULE_HEAP_SIZE (16U * 1024U)
+#define WASM_LINEAR_BASE 0x5000000UL
+#define WASM_EXPECTED_PAGE_SIZE 65536U
 
-/* Minimal WASM module:
- *   export function run() -> i32
- *   return 42
- *
- * Writable because WAMR may modify the module buffer.
+#define WASM_STACK_SIZE (16U * 1024U)
+#define WASM_MODULE_HEAP_SIZE 0U
+
+/*
+ * Module:
+ *   (module
+ *     (memory 1 1)
+ *     (func (export "run") (result i32)
+ *       i32.const 0
+ *       i32.const 42
+ *       i32.store
+ *       i32.const 0
+ *       i32.load
+ *     )
+ *   )
  */
 static uint8_t test_module[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+
+    /* Type section */
     0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+
+    /* Function section */
     0x03, 0x02, 0x01, 0x00,
+
+    /* Memory section: minimum 1 page, maximum 1 page */
+    0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+
+    /* Export section: run */
     0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
-    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b
+
+    /* Code section */
+    0x0a, 0x10, 0x01, 0x0e,
+    0x00,
+    0x41, 0x00,
+    0x41, 0x2a,
+    0x36, 0x02, 0x00,
+    0x41, 0x00,
+    0x28, 0x02, 0x00,
+    0x0b
 };
 
 void init(void)
@@ -31,8 +59,13 @@ void init(void)
     wasm_module_inst_t module_inst = NULL;
     wasm_exec_env_t exec_env = NULL;
     wasm_function_inst_t function = NULL;
+    wasm_memory_inst_t memory = NULL;
 
     uint32_t result[1] = {0};
+    uint64_t pages;
+    uint64_t bytes_per_page;
+    void *memory_base;
+    uint32_t stored_value = 0;
 
     init_args.mem_alloc_type = Alloc_With_Pool;
     init_args.mem_alloc_option.pool.heap_buf =
@@ -72,6 +105,55 @@ void init(void)
         return;
     }
 
+    microkit_dbg_puts("INFINOS|WASM: module instantiated\n");
+
+    memory = wasm_runtime_get_memory(module_inst, 0);
+
+    if (memory == NULL) {
+        microkit_dbg_puts("INFINOS|WASM: linear memory not found\n");
+        goto cleanup;
+    }
+
+    pages = wasm_memory_get_cur_page_count(memory);
+    bytes_per_page = wasm_memory_get_bytes_per_page(memory);
+    memory_base = wasm_memory_get_base_address(memory);
+    microkit_dbg_puts("INFINOS|WASM: pages = ");
+    microkit_dbg_put32((uint32_t)pages);
+    microkit_dbg_puts("\nINFINOS|WASM: bytes per page = ");
+    microkit_dbg_put32((uint32_t)bytes_per_page);
+    microkit_dbg_puts("\n");
+
+    if (pages != 1 || bytes_per_page != WASM_EXPECTED_PAGE_SIZE) {
+        microkit_dbg_puts("INFINOS|WASM: unexpected memory dimensions\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: one 64KiB memory page confirmed\n");
+
+    if ((uintptr_t)memory_base != WASM_LINEAR_BASE) {
+        microkit_dbg_puts("INFINOS|WASM: unexpected linear memory base\n");
+        microkit_dbg_put32((uint32_t)(uintptr_t)memory_base);
+        microkit_dbg_puts("\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: linear memory base confirmed\n");
+
+    if (!wasm_runtime_validate_app_addr(
+            module_inst, 0, sizeof(uint32_t))) {
+        microkit_dbg_puts("INFINOS|WASM: valid address rejected\n");
+        goto cleanup;
+    }
+
+    if (wasm_runtime_validate_app_addr(
+            module_inst, WASM_EXPECTED_PAGE_SIZE, 1)) {
+        microkit_dbg_puts("INFINOS|WASM: out-of-bounds address accepted\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: bounds validation passed\n");
+    wasm_runtime_set_exception(module_inst, NULL);
+
     function = wasm_runtime_lookup_function(module_inst, "run");
 
     if (function == NULL) {
@@ -93,7 +175,15 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: execution succeeded; run() returned ");
+    stored_value = ((volatile uint8_t *)memory_base)[0] | ((uint32_t)((volatile uint8_t *)memory_base)[1] << 8) | ((uint32_t)((volatile uint8_t *)memory_base)[2] << 16) | ((uint32_t)((volatile uint8_t *)memory_base)[3] << 24);
+
+    if (result[0] != 42 || stored_value != 42) {
+        microkit_dbg_puts("INFINOS|WASM: linear memory read/write failed\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: guest linear memory write/read passed\n");
+    microkit_dbg_puts("INFINOS|WASM: execution returned ");
     microkit_dbg_put32(result[0]);
     microkit_dbg_puts("\n");
 
