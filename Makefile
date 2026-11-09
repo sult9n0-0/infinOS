@@ -28,7 +28,7 @@ all: $(BUILD_DIR)/loader.img
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/control.o: components/control/control.c | $(BUILD_DIR)
+$(BUILD_DIR)/control.o: components/control/control.c interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/worker.o: components/worker/worker.c | $(BUILD_DIR)
@@ -62,7 +62,7 @@ $(WAMR_ARCHIVE):
 	cmake -S $(WAMR_DIR) -B $(WAMR_BUILD_DIR) -DWAMR_BUILD_LIBC_BUILTIN=0
 	cmake --build $(WAMR_BUILD_DIR) --target vmlib -j$(WAMR_BUILD_JOBS)
 
-$(BUILD_DIR)/wasm.o: components/wasm/wasm.c $(WAMR_ARCHIVE) | $(BUILD_DIR)
+$(BUILD_DIR)/wasm.o: components/wasm/wasm.c interfaces/wasm_control_protocol.h $(WAMR_ARCHIVE) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(WAMR_INCLUDES) $< -o $@
 
 $(BUILD_DIR)/wasm.elf: $(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE)

@@ -1,8 +1,19 @@
 #include <microkit.h>
 #include <stddef.h>
 #include <stdint.h>
+
 #include "task_protocol.h"
 #include "object_store_protocol.h"
+#include "wasm_control_protocol.h"
+
+#define OBJECT_STORE_STAGING \
+    ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
+
+#define WASM_CONTROL_STAGING \
+    ((uint8_t *)(uintptr_t)INFINOS_WASM_CONTROL_STAGING_ADDRESS)
+
+static uint64_t published_object_id[INFINOS_OBJECT_STORE_ID_WORDS];
+static int published_object_ready;
 
 static int check_worker_request(uint32_t label,
                                 uint32_t count,
@@ -31,7 +42,6 @@ static int check_worker_request(uint32_t label,
     return result.status == expected;
 }
 
-
 static int test_object_store(void)
 {
     static const uint8_t sample[] = {
@@ -39,11 +49,8 @@ static int test_object_store(void)
         'i', 'm', 'm', 'u', 't', 'a', 'b', 'l', 'e'
     };
 
-    uint8_t *staging =
-        (uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS;
-
     for (size_t i = 0; i < sizeof(sample); i++) {
-        staging[i] = sample[i];
+        OBJECT_STORE_STAGING[i] = sample[i];
     }
 
     microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
@@ -62,22 +69,23 @@ static int test_object_store(void)
         return 0;
     }
 
-    uint64_t id_words[INFINOS_OBJECT_STORE_ID_WORDS];
-
     for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
-        id_words[i] = microkit_mr_get((seL4_Uint8)(i + 1U));
+        published_object_id[i] =
+            microkit_mr_get((seL4_Uint8)(i + 1U));
     }
 
-    /* Clear the staging area to prove GET repopulates it. */
+    published_object_ready = 1;
+
+    /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
-        staging[i] = 0;
+        OBJECT_STORE_STAGING[i] = 0;
     }
 
     microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
 
     for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
-        microkit_mr_set((seL4_Uint8)(i + 2U), id_words[i]);
+        microkit_mr_set((seL4_Uint8)(i + 2U), published_object_id[i]);
     }
 
     microkit_msginfo get_response = microkit_ppcall(
@@ -94,12 +102,82 @@ static int test_object_store(void)
     }
 
     for (size_t i = 0; i < sizeof(sample); i++) {
-        if (staging[i] != sample[i]) {
+        if (OBJECT_STORE_STAGING[i] != sample[i]) {
             return 0;
         }
     }
 
     return 1;
+}
+
+static microkit_msginfo wasm_control_respond(uint32_t status, uint32_t size)
+{
+    microkit_mr_set(0, status);
+    microkit_mr_set(1, size);
+
+    return microkit_msginfo_new(
+        0, INFINOS_WASM_CONTROL_RESPONSE_WORDS);
+}
+
+microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
+{
+    if (ch != INFINOS_WASM_CONTROL_SERVER_CHANNEL ||
+        microkit_msginfo_get_label(msginfo) != INFINOS_WASM_CONTROL_MSG ||
+        microkit_msginfo_get_count(msginfo) !=
+            INFINOS_WASM_CONTROL_REQUEST_WORDS) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_INVALID, 0);
+    }
+
+    if (microkit_mr_get(0) !=
+            INFINOS_WASM_CONTROL_PROTOCOL_VERSION ||
+        microkit_mr_get(1) !=
+            INFINOS_WASM_CONTROL_OP_FETCH_TEST_OBJECT) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_INVALID, 0);
+    }
+
+    if (!published_object_ready) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_NOT_READY, 0);
+    }
+
+    /* Ask the Object Store to retrieve the published object. */
+    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 2U), published_object_id[i]);
+    }
+
+    microkit_msginfo store_response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
+                             INFINOS_OBJECT_STORE_GET_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(store_response) != 0 ||
+        microkit_msginfo_get_count(store_response) !=
+            INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_STORE_ERROR, 0);
+    }
+
+    uint64_t object_size = microkit_mr_get(1);
+
+    if (object_size > INFINOS_OBJECT_STORE_STAGING_SIZE ||
+        object_size > INFINOS_WASM_CONTROL_STAGING_SIZE) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_STORE_ERROR, 0);
+    }
+
+    /* Copy across the two separately protected staging regions. */
+    for (size_t i = 0; i < (size_t)object_size; i++) {
+        WASM_CONTROL_STAGING[i] = OBJECT_STORE_STAGING[i];
+    }
+
+    return wasm_control_respond(
+        INFINOS_WASM_CONTROL_STATUS_OK, (uint32_t)object_size);
 }
 
 #define CHECK_IPC(name, label, count, version, task, payload, expected) \
@@ -117,14 +195,12 @@ void init(void)
 {
     microkit_dbg_puts("INFINOS|CONTROL: started\n");
 
-    /* Valid request */
     CHECK_IPC("valid request",
               INFINOS_MSG_TASK, 3,
               INFINOS_PROTOCOL_VERSION,
               INFINOS_TASK_ECHO, 42,
               INFINOS_STATUS_OK);
 
-    /* Invalid message metadata */
     CHECK_IPC("invalid message label",
               99, 3,
               INFINOS_PROTOCOL_VERSION,
@@ -143,7 +219,6 @@ void init(void)
               INFINOS_TASK_ECHO, 42,
               INFINOS_STATUS_INVALID);
 
-    /* Invalid protocol fields */
     CHECK_IPC("unsupported protocol version",
               INFINOS_MSG_TASK, 3,
               99,
@@ -165,10 +240,11 @@ void init(void)
     microkit_dbg_puts("INFINOS|CONTROL: all IPC tests passed\n");
 
     if (test_object_store()) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
     } else {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
-        return;
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
     }
 }
 

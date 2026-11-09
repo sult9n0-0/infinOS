@@ -5,6 +5,8 @@
     <memory_region name="wasm_linear_memory" size="0x400_0000"/>
     <!-- Shared transfer buffer; object-store backing memory stays private. -->
     <memory_region name="object_store_staging" size="0x10000"/>
+    <!-- Separate transfer buffer shared only by Control and WASM. -->
+    <memory_region name="wasm_control_staging" size="0x10000"/>
     <domains>
         <domain name="monitor" id="0"/>
         <domain name="control" id="1"/>
@@ -26,6 +28,7 @@
     <protection_domain name="control" domain="control" priority="99">
         <program_image path="control.elf"/>
         <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
+        <map mr="wasm_control_staging" vaddr="0xA000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="worker" domain="worker" priority="100" passive="true">
@@ -41,6 +44,7 @@
         <program_image path="wasm.elf"/>
         <map mr="wasm_memory" vaddr="0x4000000" perms="rw"/>
         <map mr="wasm_linear_memory" vaddr="0x5000000" perms="rw"/>
+        <map mr="wasm_control_staging" vaddr="0xA000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="infinos_monitor" domain="observer">
@@ -56,4 +60,9 @@
         <end pd="control" id="1" pp="true"/>
         <end pd="object_store" id="0"/>
     </channel>
+    <channel>
+        <end pd="wasm" id="0" pp="true"/>
+        <end pd="control" id="2"/>
+    </channel>
+
 </system>
