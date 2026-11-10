@@ -69,9 +69,13 @@ static uint32_t monitor_validate(
     return (uint32_t)microkit_mr_get(0);
 }
 
-microkit_msginfo protected(microkit_channel ch __attribute__((unused)),
+microkit_msginfo protected(microkit_channel ch,
                            microkit_msginfo msginfo)
 {
+    if (ch != 0U) {
+        return respond(INFINOS_OBJECT_STORE_STATUS_DENIED, 1);
+    }
+
     const seL4_Word label = microkit_msginfo_get_label(msginfo);
     const seL4_Word count = microkit_msginfo_get_count(msginfo);
 

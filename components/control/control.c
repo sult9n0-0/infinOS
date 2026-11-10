@@ -293,6 +293,26 @@ static int object_store_expect_denied(
     return 1;
 }
 
+static int object_store_expect_invalid(
+    uint32_t label,
+    uint32_t version,
+    uint32_t operation,
+    uint32_t count,
+    uint64_t size)
+{
+    microkit_mr_set(0, version);
+    microkit_mr_set(1, operation);
+    microkit_mr_set(2, size);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(label, count));
+
+    return microkit_msginfo_get_label(response) == 0 &&
+           microkit_msginfo_get_count(response) == 1U &&
+           microkit_mr_get(0) == INFINOS_OBJECT_STORE_STATUS_INVALID;
+}
+
 static int test_object_store(void)
 {
     if (monitor_malformed_request(
@@ -338,6 +358,122 @@ static int test_object_store(void)
         return 0;
     }
     microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: short request\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG + 1U,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION + 1U,
+            INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT,
+            INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS - 1U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_GET,
+            INFINOS_OBJECT_STORE_GET_REQUEST_WORDS - 1U, 0U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT,
+            INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS,
+            INFINOS_OBJECT_STORE_STAGING_SIZE + 1U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            99U, 2U, 0U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG + 1U,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION + 1U,
+            INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT,
+            INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS - 1U, 16U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_GET,
+            INFINOS_OBJECT_STORE_GET_REQUEST_WORDS - 1U, 0U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            INFINOS_OBJECT_STORE_OP_PUT,
+            INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS,
+            INFINOS_OBJECT_STORE_STAGING_SIZE + 1U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
+
+    if (!object_store_expect_invalid(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
+            99U, 2U, 0U)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
 
     static const uint8_t sample[] = {
         'I', 'n', 'f', 'i', 'n', 'O', 'S', 0,
