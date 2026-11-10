@@ -47,7 +47,7 @@
         <map mr="wasm_control_staging" vaddr="0xA000000" perms="rw"/>
     </protection_domain>
 
-    <protection_domain name="infinos_monitor" domain="observer">
+    <protection_domain name="infinos_monitor" domain="observer" priority="110">
         <program_image path="monitor.elf"/>
     </protection_domain>
 
@@ -63,6 +63,11 @@
     <channel>
         <end pd="wasm" id="0" pp="true"/>
         <end pd="control" id="2"/>
+    </channel>
+
+    <channel>
+        <end pd="control" id="3" pp="true"/>
+        <end pd="infinos_monitor" id="0"/>
     </channel>
 
 </system>

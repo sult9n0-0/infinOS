@@ -132,7 +132,7 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     if (microkit_mr_get(0) !=
             INFINOS_WASM_CONTROL_PROTOCOL_VERSION ||
         microkit_mr_get(1) !=
-            INFINOS_WASM_CONTROL_OP_FETCH_TEST_OBJECT) {
+            INFINOS_WASM_CONTROL_OP_OBJECT_GET) {
         return wasm_control_respond(
             INFINOS_WASM_CONTROL_STATUS_INVALID, 0);
     }
@@ -140,6 +140,22 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     if (!published_object_ready) {
         return wasm_control_respond(
             INFINOS_WASM_CONTROL_STATUS_NOT_READY, 0);
+    }
+
+    for (size_t i = 0; i < INFINOS_WASM_CONTROL_ID_WORDS; i++) {
+        if (microkit_mr_get((seL4_Uint8)(i + 2U)) !=
+            published_object_id[i]) {
+            return wasm_control_respond(
+                INFINOS_WASM_CONTROL_STATUS_DENIED, 0);
+        }
+    }
+
+    uint64_t capacity = microkit_mr_get(6);
+
+    if (capacity == 0 ||
+        capacity > INFINOS_WASM_CONTROL_MAX_TRANSFER) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_CAPACITY, 0);
     }
 
     /* Ask the Object Store to retrieve the published object. */
@@ -164,6 +180,11 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     }
 
     uint64_t object_size = microkit_mr_get(1);
+
+    if (object_size > capacity) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_CAPACITY, 0);
+    }
 
     if (object_size > INFINOS_OBJECT_STORE_STAGING_SIZE ||
         object_size > INFINOS_WASM_CONTROL_STAGING_SIZE) {

@@ -12,105 +12,120 @@
 #define WASM_STACK_SIZE (16U * 1024U)
 #define WASM_MODULE_HEAP_SIZE 0U
 
-/*
- * Module:
- *   (module
- *     (memory 1 1)
- *     (func (export "run") (result i32)
- *       i32.const 0
- *       i32.const 42
- *       i32.store
- *       i32.const 0
- *       i32.load
- *     )
- *   )
- */
-static uint8_t test_module[] = {
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+#include "test_module.h"
 
-    /* Type section */
-    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-
-    /* Function section */
-    0x03, 0x02, 0x01, 0x00,
-
-    /* Memory section: minimum 1 page, maximum 1 page */
-    0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
-
-    /* Export section: run */
-    0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
-
-    /* Code section */
-    0x0a, 0x10, 0x01, 0x0e,
-    0x00,
-    0x41, 0x00,
-    0x41, 0x2a,
-    0x36, 0x02, 0x00,
-    0x41, 0x00,
-    0x28, 0x02, 0x00,
-    0x0b
-};
-
-
-#define WASM_OBJECT_OFFSET 16U
-
-static int test_object_store_transfer(wasm_module_inst_t module_inst,
-                                      void *memory_base)
+static int32_t native_object_get(wasm_exec_env_t exec_env,
+                                 uint32_t id_offset,
+                                 uint32_t destination_offset,
+                                 uint32_t capacity,
+                                 uint32_t size_offset)
 {
-    static const uint8_t expected[] = {
-        'I', 'n', 'f', 'i', 'n', 'O', 'S', 0,
-        'i', 'm', 'm', 'u', 't', 'a', 'b', 'l', 'e'
-    };
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
+    microkit_dbg_puts("INFINOS|WASM: object_get entered\n");
 
-    uint8_t *staging =
-        (uint8_t *)(uintptr_t)INFINOS_WASM_CONTROL_STAGING_ADDRESS;
-    uint8_t *guest_memory = (uint8_t *)memory_base;
+    microkit_dbg_puts("INFINOS|WASM: guest offsets: ");
+    microkit_dbg_put32(id_offset);
+    microkit_dbg_puts(" ");
+    microkit_dbg_put32(destination_offset);
+    microkit_dbg_puts(" ");
+    microkit_dbg_put32(capacity);
+    microkit_dbg_puts(" ");
+    microkit_dbg_put32(size_offset);
+    microkit_dbg_puts("\n");
+
+    if (capacity == 0 || capacity > INFINOS_WASM_CONTROL_MAX_TRANSFER) {
+        microkit_dbg_puts("INFINOS|WASM: invalid capacity\n");
+        return -1;
+    }
+    if (!wasm_runtime_validate_app_addr(
+            inst, id_offset, INFINOS_WASM_CONTROL_ID_SIZE)) {
+        microkit_dbg_puts("INFINOS|WASM: ID bounds check failed\n");
+        return -1;
+    }
+    if (!wasm_runtime_validate_app_addr(
+            inst, destination_offset, capacity)) {
+        microkit_dbg_puts("INFINOS|WASM: destination bounds check failed\n");
+        return -1;
+    }
+    if (!wasm_runtime_validate_app_addr(inst, size_offset, sizeof(uint32_t))) {
+        microkit_dbg_puts("INFINOS|WASM: size bounds check failed\n");
+        return -1;
+    }
+    microkit_dbg_puts("INFINOS|WASM: guest bounds checks passed\n");
+
+    const uint8_t *id =
+        wasm_runtime_addr_app_to_native(inst, id_offset);
+    uint8_t *destination =
+        wasm_runtime_addr_app_to_native(inst, destination_offset);
+    uint8_t *size_bytes =
+        wasm_runtime_addr_app_to_native(inst, size_offset);
+
+    microkit_dbg_puts("INFINOS|WASM: guest addresses converted\n");
+    for (size_t i = 0; i < sizeof(uint32_t); i++) size_bytes[i] = 0;
+    microkit_dbg_puts("INFINOS|WASM: size output cleared\n");
 
     microkit_mr_set(0, INFINOS_WASM_CONTROL_PROTOCOL_VERSION);
-    microkit_mr_set(1, INFINOS_WASM_CONTROL_OP_FETCH_TEST_OBJECT);
+    microkit_mr_set(1, INFINOS_WASM_CONTROL_OP_OBJECT_GET);
 
+    for (size_t word = 0; word < INFINOS_WASM_CONTROL_ID_WORDS; word++) {
+        uint64_t value = 0;
+        for (size_t byte = 0; byte < 8U; byte++) {
+            value |= (uint64_t)id[word * 8U + byte] << (byte * 8U);
+        }
+        microkit_mr_set((seL4_Uint8)(word + 2U), value);
+    }
+
+    microkit_mr_set(6, capacity);
+
+    microkit_dbg_puts("INFINOS|WASM: calling Control\n");
     microkit_msginfo response = microkit_ppcall(
         INFINOS_WASM_CONTROL_CALL_CHANNEL,
         microkit_msginfo_new(INFINOS_WASM_CONTROL_MSG,
                              INFINOS_WASM_CONTROL_REQUEST_WORDS));
 
+    microkit_dbg_puts("INFINOS|WASM: Control returned\n");
     if (microkit_msginfo_get_label(response) != 0 ||
         microkit_msginfo_get_count(response) !=
-            INFINOS_WASM_CONTROL_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINOS_WASM_CONTROL_STATUS_OK) {
-        microkit_dbg_puts("INFINOS|WASM: Control object request failed\n");
-        return 0;
+            INFINOS_WASM_CONTROL_RESPONSE_WORDS) {
+        return -3;
     }
 
+    microkit_dbg_puts("INFINOS|WASM: response shape valid\n");
+    uint64_t status = microkit_mr_get(0);
     uint64_t object_size = microkit_mr_get(1);
 
-    if (object_size != sizeof(expected) ||
-        object_size > INFINOS_WASM_CONTROL_STAGING_SIZE) {
-        microkit_dbg_puts("INFINOS|WASM: unexpected object size\n");
-        return 0;
+    microkit_dbg_puts("INFINOS|WASM: response status = ");
+    microkit_dbg_put32((uint32_t)status);
+    microkit_dbg_puts("\n");
+    if (status != INFINOS_WASM_CONTROL_STATUS_OK) {
+        return status == INFINOS_WASM_CONTROL_STATUS_DENIED ? -4 :
+               status == INFINOS_WASM_CONTROL_STATUS_CAPACITY ? -5 : -2;
     }
 
-    if (!wasm_runtime_validate_app_addr(
-            module_inst, WASM_OBJECT_OFFSET, (uint32_t)object_size)) {
-        microkit_dbg_puts("INFINOS|WASM: object destination is invalid\n");
-        return 0;
+    if (object_size > capacity ||
+        object_size > INFINOS_WASM_CONTROL_MAX_TRANSFER) {
+        return -5;
     }
 
-    for (size_t i = 0; i < (size_t)object_size; i++) {
-        guest_memory[WASM_OBJECT_OFFSET + i] = staging[i];
+    microkit_dbg_puts("INFINOS|WASM: response size valid\n");
+    microkit_dbg_puts("INFINOS|WASM: accessing shared staging\n");
+    const uint8_t *staging =
+        (const uint8_t *)(uintptr_t)INFINOS_WASM_CONTROL_STAGING_ADDRESS;
+
+    for (uint32_t i = 0; i < (uint32_t)object_size; i++) {
+        destination[i] = staging[i];
     }
 
-    for (size_t i = 0; i < sizeof(expected); i++) {
-        if (guest_memory[WASM_OBJECT_OFFSET + i] != expected[i]) {
-            microkit_dbg_puts("INFINOS|WASM: object content mismatch\n");
-            return 0;
-        }
-    }
-
-    microkit_dbg_puts(
-        "INFINOS|WASM: Object Store transfer verified in guest memory\n");
-    return 1;
+    microkit_dbg_puts("INFINOS|WASM: payload copied\n");
+    for (size_t i = 0; i < sizeof(uint32_t); i++)
+        size_bytes[i] = (uint8_t)(object_size >> (i * 8U));
+    microkit_dbg_puts("INFINOS|WASM: size output written\n");
+    return 0;
 }
+
+static NativeSymbol native_symbols[] = {
+    { "object_get", native_object_get, "(iiii)i", NULL }
+};
 
 void init(void)
 {
@@ -127,7 +142,6 @@ void init(void)
     uint64_t pages;
     uint64_t bytes_per_page;
     void *memory_base;
-    uint32_t stored_value = 0;
 
     init_args.mem_alloc_type = Alloc_With_Pool;
     init_args.mem_alloc_option.pool.heap_buf =
@@ -142,6 +156,15 @@ void init(void)
 
     microkit_dbg_puts("INFINOS|WASM: runtime initialized\n");
 
+    if (!wasm_runtime_register_natives(
+            "infinos", native_symbols,
+            sizeof(native_symbols) / sizeof(native_symbols[0]))) {
+        microkit_dbg_puts("INFINOS|WASM: native API registration failed\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: native API registered\n");
+
     module = wasm_runtime_load(
         test_module, (uint32_t)sizeof(test_module),
         error_buf, sizeof(error_buf));
@@ -150,7 +173,7 @@ void init(void)
         microkit_dbg_puts("INFINOS|WASM: module load failed: ");
         microkit_dbg_puts(error_buf);
         microkit_dbg_puts("\n");
-        return;
+        goto cleanup;
     }
 
     microkit_dbg_puts("INFINOS|WASM: module loaded\n");
@@ -163,8 +186,7 @@ void init(void)
         microkit_dbg_puts("INFINOS|WASM: instantiate failed: ");
         microkit_dbg_puts(error_buf);
         microkit_dbg_puts("\n");
-        wasm_runtime_unload(module);
-        return;
+        goto cleanup;
     }
 
     microkit_dbg_puts("INFINOS|WASM: module instantiated\n");
@@ -214,11 +236,7 @@ void init(void)
     }
 
     microkit_dbg_puts("INFINOS|WASM: bounds validation passed\n");
-
-    if (!test_object_store_transfer(module_inst, memory_base)) {
-        goto cleanup;
-    }
-    wasm_runtime_set_exception(module_inst, NULL);
+    wasm_runtime_clear_exception(module_inst);
 
     function = wasm_runtime_lookup_function(module_inst, "run");
 
@@ -241,14 +259,13 @@ void init(void)
         goto cleanup;
     }
 
-    stored_value = ((volatile uint8_t *)memory_base)[0] | ((uint32_t)((volatile uint8_t *)memory_base)[1] << 8) | ((uint32_t)((volatile uint8_t *)memory_base)[2] << 16) | ((uint32_t)((volatile uint8_t *)memory_base)[3] << 24);
-
-    if (result[0] != 42 || stored_value != 42) {
-        microkit_dbg_puts("INFINOS|WASM: linear memory read/write failed\n");
+    if (result[0] != 42) {
+        microkit_dbg_puts("INFINOS|WASM: guest object_get verification failed\n");
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: guest linear memory write/read passed\n");
+    microkit_dbg_puts(
+        "INFINOS|WASM: guest object_get and payload verification passed\n");
     microkit_dbg_puts("INFINOS|WASM: execution returned ");
     microkit_dbg_put32(result[0]);
     microkit_dbg_puts("\n");
@@ -258,8 +275,15 @@ cleanup:
         wasm_runtime_destroy_exec_env(exec_env);
     }
 
-    wasm_runtime_deinstantiate(module_inst);
-    wasm_runtime_unload(module);
+    if (module_inst != NULL) {
+        wasm_runtime_deinstantiate(module_inst);
+    }
+
+    if (module != NULL) {
+        wasm_runtime_unload(module);
+    }
+
+    wasm_runtime_destroy();
 }
 
 void notified(microkit_channel ch)

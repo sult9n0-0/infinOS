@@ -1,0 +1,44 @@
+<system>
+    <!-- WAMR internal allocator pool: 16 MiB -->
+    <memory_region name="wasm_memory" size="0x100_0000"/>
+    <!-- WebAssembly linear-memory arena: 64 MiB -->
+    <memory_region name="wasm_linear_memory" size="0x400_0000"/>
+    <domains>
+        <domain name="monitor" id="0"/>
+        <domain name="control" id="1"/>
+        <domain name="worker" id="2"/>
+        <domain name="observer" id="3"/>
+        <domain name="wasm" id="4"/>
+        <domain_schedule>
+            <schedule_entry domain="worker" duration="8000 us"/>
+            <schedule_entry domain="control" duration="8000 us"/>
+            <schedule_entry domain="monitor" duration="4000 us"/>
+            <schedule_entry domain="observer" duration="4000 us"/>
+            <schedule_entry domain="wasm" duration="8000 us"/>
+            <schedule_end_marker/>
+        </domain_schedule>
+    </domains>
+
+    <protection_domain name="control" domain="control" priority="99">
+        <program_image path="control.elf"/>
+    </protection_domain>
+
+    <protection_domain name="worker" domain="worker" priority="100" passive="true">
+        <program_image path="worker.elf"/>
+    </protection_domain>
+
+    <protection_domain name="wasm" domain="wasm" priority="90">
+        <program_image path="wasm.elf"/>
+        <map mr="wasm_memory" vaddr="0x4000000" perms="rw"/>
+        <map mr="wasm_linear_memory" vaddr="0x5000000" perms="rw"/>
+    </protection_domain>
+
+    <protection_domain name="infinos_monitor" domain="observer">
+        <program_image path="monitor.elf"/>
+    </protection_domain>
+
+    <channel>
+        <end pd="control" id="0" pp="true"/>
+        <end pd="worker" id="0"/>
+    </channel>
+</system>
