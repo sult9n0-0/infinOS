@@ -5,6 +5,7 @@
 #include "task_protocol.h"
 #include "object_store_protocol.h"
 #include "wasm_control_protocol.h"
+#include "monitor_protocol.h"
 
 #define OBJECT_STORE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
@@ -14,6 +15,7 @@
 
 static uint64_t published_object_id[INFINOS_OBJECT_STORE_ID_WORDS];
 static int published_object_ready;
+static uint64_t published_lease_id;
 
 static int check_worker_request(uint32_t label,
                                 uint32_t count,
@@ -40,6 +42,64 @@ static int check_worker_request(uint32_t label,
     };
 
     return result.status == expected;
+}
+
+
+static uint32_t monitor_validate(const uint64_t object_id[4])
+{
+    if (published_lease_id == 0U) {
+        return INFINOS_MONITOR_STATUS_NOT_FOUND;
+    }
+
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_VALIDATE_LEASE);
+    microkit_mr_set(2, published_lease_id);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_id[i]);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(INFINOS_MONITOR_MSG,
+                             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_RESPONSE_WORDS) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return (uint32_t)microkit_mr_get(0);
+}
+
+static int monitor_authorize_published_object(void)
+{
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 2U),
+                        published_object_id[i]);
+    }
+
+    microkit_mr_set(6, INFINOS_MONITOR_PERMISSION_READ);
+    microkit_mr_set(7, INFINOS_MONITOR_COUNTER_HZ * 5U);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(INFINOS_MONITOR_MSG,
+                             INFINOS_MONITOR_AUTHORIZE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_AUTHORIZE_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_MONITOR_STATUS_OK) {
+        return 0;
+    }
+
+    published_lease_id = microkit_mr_get(1);
+    return published_lease_id != 0U;
 }
 
 static int test_object_store(void)
@@ -74,7 +134,40 @@ static int test_object_store(void)
             microkit_mr_get((seL4_Uint8)(i + 1U));
     }
 
+
     published_object_ready = 1;
+
+    if (!monitor_authorize_published_object()) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: authorize published object\n");
+        return 0;
+    }
+
+    uint64_t mismatched_id[4];
+    for (uint32_t i = 0; i < 4U; i++) {
+        mismatched_id[i] = published_object_id[i];
+    }
+    mismatched_id[0] ^= 1U;
+
+    if (monitor_validate(mismatched_id) !=
+        INFINOS_MONITOR_STATUS_DENIED) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: object mismatch denial\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|MONITOR_TEST: PASS: object mismatch denied\n");
+
+    if (monitor_validate(published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: valid lease\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|MONITOR_TEST: PASS: valid lease\n");
 
     /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
@@ -158,7 +251,13 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             INFINOS_WASM_CONTROL_STATUS_CAPACITY, 0);
     }
 
-    /* Ask the Object Store to retrieve the published object. */
+    if (monitor_validate(published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK) {
+        return wasm_control_respond(
+            INFINOS_WASM_CONTROL_STATUS_DENIED, 0);
+    }
+
+    /* Ask the Object Store to retrieve the authorized object. */
     microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
 
