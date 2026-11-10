@@ -45,6 +45,26 @@ static int check_worker_request(uint32_t label,
 }
 
 
+static uint32_t monitor_malformed_request(
+    seL4_Word label, seL4_Word version,
+    seL4_Word operation, seL4_Word count)
+{
+    microkit_mr_set(0, version);
+    microkit_mr_set(1, operation);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(label, count));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_RESPONSE_WORDS) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return (uint32_t)microkit_mr_get(0);
+}
+
 static uint32_t monitor_validate(const uint64_t object_id[4])
 {
     if (published_lease_id == 0U) {
@@ -133,6 +153,50 @@ static int monitor_authorize_published_object(uint64_t duration_ticks)
 
 static int test_object_store(void)
 {
+    if (monitor_malformed_request(
+            INFINOS_MONITOR_MSG + 1U,
+            INFINOS_MONITOR_PROTOCOL_VERSION,
+            INFINOS_MONITOR_OP_VALIDATE_LEASE,
+            INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid label\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid label\n");
+
+    if (monitor_malformed_request(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_PROTOCOL_VERSION + 1U,
+            INFINOS_MONITOR_OP_VALIDATE_LEASE,
+            INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid version\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid version\n");
+
+    if (monitor_malformed_request(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_PROTOCOL_VERSION,
+            99U,
+            INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid operation\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid operation\n");
+
+    if (monitor_malformed_request(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_PROTOCOL_VERSION,
+            INFINOS_MONITOR_OP_VALIDATE_LEASE,
+            INFINOS_MONITOR_VALIDATE_REQUEST_WORDS - 1U) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: short request\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: short request\n");
+
     static const uint8_t sample[] = {
         'I', 'n', 'f', 'i', 'n', 'O', 'S', 0,
         'i', 'm', 'm', 'u', 't', 'a', 'b', 'l', 'e'
@@ -220,7 +284,7 @@ static int test_object_store(void)
         monitor_validate(published_object_id) !=
             INFINOS_MONITOR_STATUS_EXPIRED) {
         microkit_dbg_puts(
-            "INFINOS|MONITOR_TEST: FAIL: lease expiry\\n");
+            "INFINOS|MONITOR_TEST: FAIL: lease expiry\n");
         return 0;
     }
 
@@ -230,7 +294,7 @@ static int test_object_store(void)
     if (!monitor_authorize_published_object(
             INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
-            "INFINOS|MONITOR_TEST: FAIL: renew after expiry\\n");
+            "INFINOS|MONITOR_TEST: FAIL: renew after expiry\n");
         return 0;
     }
 

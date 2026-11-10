@@ -161,6 +161,10 @@ static microkit_msginfo process_lease_request(uint32_t revoke)
         return respond(INFINOS_MONITOR_STATUS_INVALID);
     }
 
+    if (!counter_ready) {
+        return respond(INFINOS_MONITOR_STATUS_DENIED);
+    }
+
     const uint64_t now = read_physical_counter();
 
     for (uint32_t i = 0; i < INFINOS_MONITOR_MAX_LEASES; i++) {
