@@ -73,7 +73,36 @@ static uint32_t monitor_validate(const uint64_t object_id[4])
     return (uint32_t)microkit_mr_get(0);
 }
 
-static int monitor_authorize_published_object(void)
+
+static uint32_t monitor_revoke(const uint64_t object_id[4])
+{
+    if (published_lease_id == 0U) {
+        return INFINOS_MONITOR_STATUS_NOT_FOUND;
+    }
+
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_REVOKE_LEASE);
+    microkit_mr_set(2, published_lease_id);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_id[i]);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(INFINOS_MONITOR_MSG,
+                             INFINOS_MONITOR_REVOKE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_RESPONSE_WORDS) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return (uint32_t)microkit_mr_get(0);
+}
+
+static int monitor_authorize_published_object(uint64_t duration_ticks)
 {
     microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
@@ -84,7 +113,7 @@ static int monitor_authorize_published_object(void)
     }
 
     microkit_mr_set(6, INFINOS_MONITOR_PERMISSION_READ);
-    microkit_mr_set(7, INFINOS_MONITOR_COUNTER_HZ * 5U);
+    microkit_mr_set(7, duration_ticks);
 
     microkit_msginfo response = microkit_ppcall(
         INFINOS_MONITOR_CHANNEL,
@@ -137,7 +166,7 @@ static int test_object_store(void)
 
     published_object_ready = 1;
 
-    if (!monitor_authorize_published_object()) {
+    if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: authorize published object\n");
         return 0;
@@ -168,6 +197,42 @@ static int test_object_store(void)
 
     microkit_dbg_puts(
         "INFINOS|MONITOR_TEST: PASS: valid lease\n");
+
+    if (monitor_revoke(published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK ||
+        monitor_validate(published_object_id) !=
+            INFINOS_MONITOR_STATUS_NOT_FOUND) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: lease revocation\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|MONITOR_TEST: PASS: lease revoked\n");
+
+    if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: reauthorize after revoke\n");
+        return 0;
+    }
+
+    if (!monitor_authorize_published_object(1U) ||
+        monitor_validate(published_object_id) !=
+            INFINOS_MONITOR_STATUS_EXPIRED) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: lease expiry\\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|MONITOR_TEST: PASS: lease expired\n");
+
+    if (!monitor_authorize_published_object(
+            INFINOS_MONITOR_COUNTER_HZ * 5U)) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: renew after expiry\\n");
+        return 0;
+    }
 
     /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
