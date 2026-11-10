@@ -65,6 +65,109 @@ static uint32_t monitor_malformed_request(
     return (uint32_t)microkit_mr_get(0);
 }
 
+static uint32_t monitor_authorize_raw(
+    const uint64_t object_id[4], uint32_t permissions,
+    uint64_t duration_ticks)
+{
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 2U), object_id[i]);
+    }
+
+    microkit_mr_set(6, permissions);
+    microkit_mr_set(7, duration_ticks);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_AUTHORIZE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    seL4_Word response_count = microkit_msginfo_get_count(response);
+
+    if ((status == INFINOS_MONITOR_STATUS_OK &&
+         response_count != INFINOS_MONITOR_AUTHORIZE_RESPONSE_WORDS) ||
+        (status != INFINOS_MONITOR_STATUS_OK &&
+         response_count != INFINOS_MONITOR_RESPONSE_WORDS)) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return status;
+}
+
+static uint32_t monitor_authorize_capture(
+    const uint64_t object_id[4], uint64_t *lease_id_out)
+{
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 2U), object_id[i]);
+    }
+
+    microkit_mr_set(6, INFINOS_MONITOR_PERMISSION_READ);
+    microkit_mr_set(7, INFINOS_MONITOR_MAX_LEASE_TICKS);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_AUTHORIZE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    seL4_Word response_count = microkit_msginfo_get_count(response);
+
+    if (status == INFINOS_MONITOR_STATUS_OK) {
+        if (response_count != INFINOS_MONITOR_AUTHORIZE_RESPONSE_WORDS) {
+            return INFINOS_MONITOR_STATUS_INVALID;
+        }
+        if (lease_id_out != NULL) {
+            *lease_id_out = microkit_mr_get(1);
+        }
+    } else if (response_count != INFINOS_MONITOR_RESPONSE_WORDS) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return status;
+}
+
+static uint32_t monitor_revoke_raw(
+    uint64_t lease_id, const uint64_t object_id[4])
+{
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_REVOKE_LEASE);
+    microkit_mr_set(2, lease_id);
+
+    for (uint32_t i = 0; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_id[i]);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_MONITOR_MSG,
+            INFINOS_MONITOR_REVOKE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_RESPONSE_WORDS) {
+        return INFINOS_MONITOR_STATUS_INVALID;
+    }
+
+    return (uint32_t)microkit_mr_get(0);
+}
+
 static uint32_t monitor_validate(const uint64_t object_id[4])
 {
     if (published_lease_id == 0U) {
@@ -229,6 +332,92 @@ static int test_object_store(void)
 
 
     published_object_ready = 1;
+
+    const uint64_t zero_object_id[4] = {0U, 0U, 0U, 0U};
+
+    if (monitor_authorize_raw(
+            published_object_id, 0U,
+            INFINOS_MONITOR_COUNTER_HZ) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid permissions\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid permissions\n");
+
+    if (monitor_authorize_raw(
+            zero_object_id, INFINOS_MONITOR_PERMISSION_READ,
+            INFINOS_MONITOR_COUNTER_HZ) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: zero object ID\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: zero object ID\n");
+
+    if (monitor_authorize_raw(
+            published_object_id, INFINOS_MONITOR_PERMISSION_READ,
+            0U) != INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: zero duration\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: zero duration\n");
+
+    if (monitor_authorize_raw(
+            published_object_id, INFINOS_MONITOR_PERMISSION_READ,
+            INFINOS_MONITOR_MAX_LEASE_TICKS + 1U) !=
+        INFINOS_MONITOR_STATUS_INVALID) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: excessive duration\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: excessive duration\n");
+
+    uint64_t capacity_lease_ids[INFINOS_MONITOR_MAX_LEASES];
+    for (uint32_t i = 0; i < INFINOS_MONITOR_MAX_LEASES; i++) {
+        if (monitor_authorize_capture(
+                published_object_id, &capacity_lease_ids[i]) !=
+                INFINOS_MONITOR_STATUS_OK ||
+            capacity_lease_ids[i] == 0U) {
+            microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: fill lease table\n");
+            return 0;
+        }
+    }
+
+    if (monitor_authorize_capture(published_object_id, NULL) !=
+        INFINOS_MONITOR_STATUS_DENIED) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: lease table capacity\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: lease table capacity\n");
+
+    if (monitor_revoke_raw(capacity_lease_ids[0], published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity revoke\n");
+        return 0;
+    }
+
+    uint64_t replacement_lease_id = 0U;
+    if (monitor_authorize_capture(
+            published_object_id, &replacement_lease_id) !=
+            INFINOS_MONITOR_STATUS_OK ||
+        replacement_lease_id == 0U) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity slot reuse\n");
+        return 0;
+    }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: revoked slot reused\n");
+
+    for (uint32_t i = 1; i < INFINOS_MONITOR_MAX_LEASES; i++) {
+        if (monitor_revoke_raw(capacity_lease_ids[i], published_object_id) !=
+            INFINOS_MONITOR_STATUS_OK) {
+            microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity cleanup\n");
+            return 0;
+        }
+    }
+    if (monitor_revoke_raw(replacement_lease_id, published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: replacement cleanup\n");
+        return 0;
+    }
+
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: capacity cleanup\n");
 
     if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
