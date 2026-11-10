@@ -254,6 +254,45 @@ static int monitor_authorize_published_object(uint64_t duration_ticks)
     return published_lease_id != 0U;
 }
 
+static int object_store_expect_denied(
+    uint64_t lease_id,
+    const uint64_t object_id[INFINOS_OBJECT_STORE_ID_WORDS],
+    size_t size)
+{
+    const uint8_t sentinel = 0xA5U;
+
+    for (size_t i = 0; i < size; i++) {
+        OBJECT_STORE_STAGING[i] = sentinel;
+    }
+
+    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
+    microkit_mr_set(2, lease_id);
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_id[i]);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
+                             INFINOS_OBJECT_STORE_GET_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != 1U ||
+        microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_DENIED) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < size; i++) {
+        if (OBJECT_STORE_STAGING[i] != sentinel) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 static int test_object_store(void)
 {
     if (monitor_malformed_request(
@@ -451,6 +490,8 @@ static int test_object_store(void)
     microkit_dbg_puts(
         "INFINOS|MONITOR_TEST: PASS: valid lease\n");
 
+    uint64_t revoked_lease_id = published_lease_id;
+
     if (monitor_revoke(published_object_id) !=
         INFINOS_MONITOR_STATUS_OK ||
         monitor_validate(published_object_id) !=
@@ -463,15 +504,31 @@ static int test_object_store(void)
     microkit_dbg_puts(
         "INFINOS|MONITOR_TEST: PASS: lease revoked\n");
 
+    if (!object_store_expect_denied(
+            revoked_lease_id, published_object_id, sizeof(sample))) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: revoked lease denial\n");
+        return 0;
+    }
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: revoked lease denied; staging unchanged\n");
+
     if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: reauthorize after revoke\n");
         return 0;
     }
 
-    if (!monitor_authorize_published_object(1U) ||
-        monitor_validate(published_object_id) !=
-            INFINOS_MONITOR_STATUS_EXPIRED) {
+    if (!monitor_authorize_published_object(1U)) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: short lease authorization\n");
+        return 0;
+    }
+
+    uint64_t expired_lease_id = published_lease_id;
+
+    if (monitor_validate(published_object_id) !=
+        INFINOS_MONITOR_STATUS_EXPIRED) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: lease expiry\n");
         return 0;
@@ -480,12 +537,42 @@ static int test_object_store(void)
     microkit_dbg_puts(
         "INFINOS|MONITOR_TEST: PASS: lease expired\n");
 
+    if (!object_store_expect_denied(
+            expired_lease_id, published_object_id, sizeof(sample))) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: expired lease denial\n");
+        return 0;
+    }
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: expired lease denied; staging unchanged\n");
+
     if (!monitor_authorize_published_object(
             INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: renew after expiry\n");
         return 0;
     }
+
+    if (!object_store_expect_denied(
+            0U, published_object_id, sizeof(sample))) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: zero lease denial\n");
+        return 0;
+    }
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: zero lease denied; staging unchanged\n");
+
+    uint64_t forged_lease_id =
+        published_lease_id == 1U ? 2U : published_lease_id ^ 1U;
+
+    if (!object_store_expect_denied(
+            forged_lease_id, published_object_id, sizeof(sample))) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: forged lease denial\n");
+        return 0;
+    }
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: forged lease denied; staging unchanged\n");
 
     /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
@@ -494,9 +581,10 @@ static int test_object_store(void)
 
     microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
+    microkit_mr_set(2, published_lease_id);
 
     for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
-        microkit_mr_set((seL4_Uint8)(i + 2U), published_object_id[i]);
+        microkit_mr_set((seL4_Uint8)(i + 3U), published_object_id[i]);
     }
 
     microkit_msginfo get_response = microkit_ppcall(
@@ -578,9 +666,10 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     /* Ask the Object Store to retrieve the authorized object. */
     microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
+    microkit_mr_set(2, published_lease_id);
 
     for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
-        microkit_mr_set((seL4_Uint8)(i + 2U), published_object_id[i]);
+        microkit_mr_set((seL4_Uint8)(i + 3U), published_object_id[i]);
     }
 
     microkit_msginfo store_response = microkit_ppcall(

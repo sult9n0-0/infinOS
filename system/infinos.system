@@ -70,4 +70,9 @@
         <end pd="infinos_monitor" id="0"/>
     </channel>
 
+    <channel>
+        <end pd="object_store" id="1" pp="true"/>
+        <end pd="infinos_monitor" id="1"/>
+    </channel>
+
 </system>

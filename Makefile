@@ -40,7 +40,7 @@ $(BUILD_DIR)/control.elf: $(BUILD_DIR)/control.o
 $(BUILD_DIR)/worker.elf: $(BUILD_DIR)/worker.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
-$(BUILD_DIR)/object_store_server.o: components/object_store/server.c interfaces/object_store.h interfaces/object_store_protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/object_store_server.o: components/object_store/server.c interfaces/object_store.h interfaces/object_store_protocol.h interfaces/monitor_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/object_store_core.o: components/object_store/object_store.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)

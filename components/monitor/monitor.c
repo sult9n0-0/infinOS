@@ -196,9 +196,13 @@ static microkit_msginfo process_lease_request(uint32_t revoke)
     return respond(INFINOS_MONITOR_STATUS_NOT_FOUND);
 }
 
-microkit_msginfo protected(microkit_channel ch __attribute__((unused)),
+microkit_msginfo protected(microkit_channel ch,
                            microkit_msginfo msginfo)
 {
+    if (ch > 1U) {
+        return respond(INFINOS_MONITOR_STATUS_DENIED);
+    }
+
     const seL4_Word label = microkit_msginfo_get_label(msginfo);
     const seL4_Word count = microkit_msginfo_get_count(msginfo);
 
@@ -213,6 +217,9 @@ microkit_msginfo protected(microkit_channel ch __attribute__((unused)),
     const uint32_t operation = (uint32_t)microkit_mr_get(1);
 
     if (operation == INFINOS_MONITOR_OP_AUTHORIZE) {
+        if (ch != 0U) {
+            return respond(INFINOS_MONITOR_STATUS_DENIED);
+        }
         if (count != INFINOS_MONITOR_AUTHORIZE_REQUEST_WORDS) {
             return respond(INFINOS_MONITOR_STATUS_INVALID);
         }
@@ -220,6 +227,10 @@ microkit_msginfo protected(microkit_channel ch __attribute__((unused)),
     }
 
     if (operation == INFINOS_MONITOR_OP_VALIDATE_LEASE) {
+        if (ch != 0U &&
+            ch != INFINOS_OBJECT_STORE_MONITOR_CHANNEL) {
+            return respond(INFINOS_MONITOR_STATUS_DENIED);
+        }
         if (count != INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) {
             return respond(INFINOS_MONITOR_STATUS_INVALID);
         }
@@ -227,6 +238,9 @@ microkit_msginfo protected(microkit_channel ch __attribute__((unused)),
     }
 
     if (operation == INFINOS_MONITOR_OP_REVOKE_LEASE) {
+        if (ch != 0U) {
+            return respond(INFINOS_MONITOR_STATUS_DENIED);
+        }
         if (count != INFINOS_MONITOR_REVOKE_REQUEST_WORDS) {
             return respond(INFINOS_MONITOR_STATUS_INVALID);
         }
