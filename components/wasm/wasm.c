@@ -12,7 +12,7 @@
 #define WASM_STACK_SIZE (16U * 1024U)
 #define WASM_MODULE_HEAP_SIZE 0U
 
-#include "test_module.h"
+#include "guest_module.h"
 
 static int32_t native_object_get(wasm_exec_env_t exec_env,
                                  uint32_t id_offset,
@@ -164,7 +164,7 @@ void init(void)
 
 
     module = wasm_runtime_load(
-        test_module, (uint32_t)sizeof(test_module),
+        guest_module, guest_module_len,
         error_buf, sizeof(error_buf));
 
     if (module == NULL) {
