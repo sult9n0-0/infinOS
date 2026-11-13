@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 #include "task_protocol.h"
+#include "task_queue.h"
+#include "task_dag.h"
 #include "object_store_protocol.h"
 #include "wasm_control_protocol.h"
 #include "monitor_protocol.h"
@@ -42,6 +44,108 @@ static int check_worker_request(uint32_t label,
     };
 
     return result.status == expected;
+}
+
+
+static int check_worker_queue_request(
+    uint32_t operation,
+    uint32_t arg1,
+    uint32_t arg2,
+    infinos_status_t expected_status,
+    uint32_t *response_id,
+    uint32_t *response_value,
+    uint32_t *response_extra)
+{
+    microkit_mr_set(0, INFINOS_PROTOCOL_VERSION);
+    microkit_mr_set(1, operation);
+    microkit_mr_set(2, arg1);
+    microkit_mr_set(3, arg2);
+
+    microkit_msginfo response = microkit_ppcall(
+        0,
+        microkit_msginfo_new(
+            INFINOS_MSG_TASK_QUEUE,
+            INFINOS_TASK_QUEUE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_TASK_QUEUE_RESPONSE_WORDS) {
+        return 0;
+    }
+
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    uint32_t id = (uint32_t)microkit_mr_get(1);
+    uint32_t value = (uint32_t)microkit_mr_get(2);
+    uint32_t extra = (uint32_t)microkit_mr_get(3);
+
+    if (status != expected_status) {
+        return 0;
+    }
+
+    if (response_id != NULL) {
+        *response_id = id;
+    }
+    if (response_value != NULL) {
+        *response_value = value;
+    }
+    if (response_extra != NULL) {
+        *response_extra = extra;
+    }
+
+    return 1;
+}
+
+
+static int check_worker_dag_request(
+    uint32_t operation,
+    uint32_t arg1,
+    uint32_t arg2,
+    uint32_t arg3,
+    uint32_t arg4,
+    infinos_status_t expected_status,
+    uint32_t *response_id,
+    uint32_t *response_value,
+    uint32_t *response_extra)
+{
+    microkit_mr_set(0, INFINOS_PROTOCOL_VERSION);
+    microkit_mr_set(1, operation);
+    microkit_mr_set(2, arg1);
+    microkit_mr_set(3, arg2);
+    microkit_mr_set(4, arg3);
+    microkit_mr_set(5, arg4);
+
+    microkit_msginfo response = microkit_ppcall(
+        0,
+        microkit_msginfo_new(
+            INFINOS_MSG_TASK_DAG,
+            INFINOS_TASK_DAG_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_TASK_DAG_RESPONSE_WORDS) {
+        return 0;
+    }
+
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    uint32_t id = (uint32_t)microkit_mr_get(1);
+    uint32_t value = (uint32_t)microkit_mr_get(2);
+    uint32_t extra = (uint32_t)microkit_mr_get(3);
+
+    if (status != expected_status) {
+        return 0;
+    }
+
+    if (response_id != NULL) {
+        *response_id = id;
+    }
+    if (response_value != NULL) {
+        *response_value = value;
+    }
+    if (response_extra != NULL) {
+        *response_extra = extra;
+    }
+
+    return 1;
 }
 
 
@@ -843,16 +947,288 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         INFINOS_WASM_CONTROL_STATUS_OK, (uint32_t)object_size);
 }
 
+static uint32_t ipc_tests_passed;
+
 #define CHECK_IPC(name, label, count, version, task, payload, expected) \
     do { \
         if (check_worker_request(label, count, version, task, payload, \
                                  expected)) { \
-            microkit_dbg_puts("INFINOS|IPC_TEST: PASS: " name "\n"); \
+            ipc_tests_passed++; \
         } else { \
             microkit_dbg_puts("INFINOS|IPC_TEST: FAIL: " name "\n"); \
             return; \
         } \
     } while (0)
+
+
+static int test_task_queue_ipc(void)
+{
+    uint32_t id = 0U, id2 = 0U, rid = 0U;
+    uint32_t value = 0U, extra = 0U;
+    uint32_t checks = 0U;
+
+#define QCHECK(name, op, a, b, status, oi, ov, oe, condition) \
+    do { \
+        if (!check_worker_queue_request(op, a, b, status, oi, ov, oe) || \
+            !(condition)) { \
+            microkit_dbg_puts("INFINOS|TASK_QUEUE_TEST: FAIL: " name "\n"); \
+            return 0; \
+        } \
+        checks++; \
+        microkit_dbg_puts("INFINOS|TASK_QUEUE_TEST: PASS: " name "\n"); \
+    } while (0)
+
+    QCHECK("submit", INFINOS_TASK_OP_SUBMIT,
+           INFINOS_TASK_ECHO, 42U, INFINOS_STATUS_OK,
+           &id, &value, &extra,
+           id != 0U && value == INFINOS_TASK_QUEUED);
+
+    QCHECK("queued status", INFINOS_TASK_OP_STATUS,
+           id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_QUEUED);
+
+    QCHECK("FIFO dequeue", INFINOS_TASK_OP_DEQUEUE,
+           0U, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_ECHO && extra == 42U);
+
+    QCHECK("running status", INFINOS_TASK_OP_STATUS,
+           id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_RUNNING);
+
+    QCHECK("successful completion", INFINOS_TASK_OP_COMPLETE,
+           id, 1U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_COMPLETED);
+
+    QCHECK("completed status retained", INFINOS_TASK_OP_STATUS,
+           id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_COMPLETED);
+
+    QCHECK("duplicate completion rejected", INFINOS_TASK_OP_COMPLETE,
+           id, 1U, INFINOS_STATUS_BAD_STATE, &rid, &value, &extra,
+           rid == id && value == INFINOS_TASK_COMPLETED);
+
+    QCHECK("empty queue", INFINOS_TASK_OP_DEQUEUE,
+           0U, 0U, INFINOS_STATUS_NOT_FOUND, &rid, &value, &extra,
+           1);
+
+    QCHECK("second submit", INFINOS_TASK_OP_SUBMIT,
+           INFINOS_TASK_ECHO, 42U, INFINOS_STATUS_OK,
+           &id2, &value, &extra,
+           id2 != 0U && id2 != id && value == INFINOS_TASK_QUEUED);
+
+    QCHECK("second dequeue", INFINOS_TASK_OP_DEQUEUE,
+           0U, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id2 && value == INFINOS_TASK_ECHO && extra == 42U);
+
+    QCHECK("failed completion", INFINOS_TASK_OP_COMPLETE,
+           id2, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id2 && value == INFINOS_TASK_FAILED);
+
+    QCHECK("failed status retained", INFINOS_TASK_OP_STATUS,
+           id2, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
+           rid == id2 && value == INFINOS_TASK_FAILED);
+
+    QCHECK("unknown request", INFINOS_TASK_OP_STATUS,
+           0xFFFFFFFFU, 0U, INFINOS_STATUS_NOT_FOUND,
+           &rid, &value, &extra, 1);
+
+#undef QCHECK
+
+    if (checks != 13U) {
+        microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL: check count\n");
+        return 0;
+    }
+
+    microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: PASS: 13 checks\n");
+    return 1;
+}
+
+
+static int test_task_dag_ipc(void)
+{
+    uint32_t a_id = 0U, b_id = 0U;
+    uint32_t a2_id = 0U, b2_id = 0U;
+    uint32_t rid = 0U, value = 0U, extra = 0U;
+    uint32_t checks = 0U;
+
+#define DGCHECK(name, op, a, b, c, d, status, oi, ov, oe, condition) \
+    do { \
+        if (!check_worker_dag_request( \
+                op, a, b, c, d, status, oi, ov, oe) || \
+            !(condition)) { \
+            microkit_dbg_puts( \
+                "INFINOS|TASK_DAG_IPC_TEST: FAIL: " name "\n"); \
+            return 0; \
+        } \
+        checks++; \
+        microkit_dbg_puts( \
+            "INFINOS|TASK_DAG_IPC_TEST: PASS: " name "\n"); \
+    } while (0)
+
+    DGCHECK("invalid stage payload",
+            INFINOS_DAG_OP_SUBMIT,
+            INFINOS_TASK_ECHO, 43U,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_STATUS_INVALID,
+            NULL, NULL, NULL, 1);
+
+    DGCHECK("submit two-stage workflow",
+            INFINOS_DAG_OP_SUBMIT,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_STATUS_OK,
+            &a_id, &b_id, &extra,
+            a_id != 0U && b_id > a_id &&
+            extra == INFINOS_DAG_ACTIVE);
+
+    DGCHECK("Stage B initially blocked",
+            INFINOS_DAG_OP_STATUS,
+            b_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b_id && value == INFINOS_TASK_BLOCKED &&
+            extra == INFINOS_DAG_ACTIVE);
+
+    DGCHECK("active workflow rejects second submit",
+            INFINOS_DAG_OP_SUBMIT,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_STATUS_BAD_STATE,
+            NULL, NULL, NULL, 1);
+
+    DGCHECK("dequeue rejects nonzero arguments",
+            INFINOS_DAG_OP_DEQUEUE,
+            1U, 0U, 0U, 0U,
+            INFINOS_STATUS_INVALID,
+            NULL, NULL, NULL, 1);
+
+    DGCHECK("dequeue Stage A",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == a_id && value == INFINOS_TASK_ECHO &&
+            extra == 42U);
+
+    DGCHECK("dequeue blocked while Stage A runs",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_BAD_STATE,
+            NULL, NULL, &extra,
+            extra == INFINOS_DAG_ACTIVE);
+
+    DGCHECK("Stage A running status",
+            INFINOS_DAG_OP_STATUS,
+            a_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == a_id && value == INFINOS_TASK_RUNNING);
+
+    DGCHECK("Stage A successful completion",
+            INFINOS_DAG_OP_COMPLETE,
+            a_id, 1U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == a_id && value == INFINOS_TASK_COMPLETED &&
+            extra == INFINOS_DAG_ACTIVE);
+
+    DGCHECK("Stage B becomes queued",
+            INFINOS_DAG_OP_STATUS,
+            b_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b_id && value == INFINOS_TASK_QUEUED);
+
+    DGCHECK("dequeue Stage B",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b_id && value == INFINOS_TASK_ECHO &&
+            extra == 42U);
+
+    DGCHECK("Stage B successful completion",
+            INFINOS_DAG_OP_COMPLETE,
+            b_id, 1U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b_id && value == INFINOS_TASK_COMPLETED &&
+            extra == INFINOS_DAG_COMPLETED);
+
+    DGCHECK("completed workflow status retained",
+            INFINOS_DAG_OP_STATUS,
+            b_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b_id && value == INFINOS_TASK_COMPLETED &&
+            extra == INFINOS_DAG_COMPLETED);
+
+    DGCHECK("completed workflow has no ready task",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_NOT_FOUND,
+            NULL, NULL, &extra,
+            extra == INFINOS_DAG_COMPLETED);
+
+    DGCHECK("submit next workflow after completion",
+            INFINOS_DAG_OP_SUBMIT,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_TASK_ECHO, 42U,
+            INFINOS_STATUS_OK,
+            &a2_id, &b2_id, &extra,
+            a2_id > b_id && b2_id > a2_id &&
+            extra == INFINOS_DAG_ACTIVE);
+
+    DGCHECK("dequeue second workflow Stage A",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == a2_id && value == INFINOS_TASK_ECHO &&
+            extra == 42U);
+
+    DGCHECK("Stage A failure propagates",
+            INFINOS_DAG_OP_COMPLETE,
+            a2_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == a2_id && value == INFINOS_TASK_FAILED &&
+            extra == INFINOS_DAG_FAILED);
+
+    DGCHECK("Stage B marked failed",
+            INFINOS_DAG_OP_STATUS,
+            b2_id, 0U, 0U, 0U,
+            INFINOS_STATUS_OK,
+            &rid, &value, &extra,
+            rid == b2_id && value == INFINOS_TASK_FAILED &&
+            extra == INFINOS_DAG_FAILED);
+
+    DGCHECK("failed workflow has no ready task",
+            INFINOS_DAG_OP_DEQUEUE,
+            0U, 0U, 0U, 0U,
+            INFINOS_STATUS_NOT_FOUND,
+            NULL, NULL, &extra,
+            extra == INFINOS_DAG_FAILED);
+
+    DGCHECK("unknown request status",
+            INFINOS_DAG_OP_STATUS,
+            0xFFFFFFFFU, 0U, 0U, 0U,
+            INFINOS_STATUS_NOT_FOUND,
+            &rid, NULL, NULL,
+            rid == 0xFFFFFFFFU);
+
+#undef DGCHECK
+
+    if (checks != 20U) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_DAG_IPC_TEST: FAIL: check count\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|TASK_DAG_IPC_TEST: PASS: 20 checks\n");
+    return 1;
+}
 
 void init(void)
 {
@@ -900,7 +1276,22 @@ void init(void)
               INFINOS_TASK_ECHO, 43,
               INFINOS_STATUS_INVALID);
 
-    microkit_dbg_puts("INFINOS|CONTROL: all IPC tests passed\n");
+    if (!test_task_queue_ipc()) {
+        microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL\n");
+        return;
+    }
+
+    if (!test_task_dag_ipc()) {
+        microkit_dbg_puts("INFINOS|TASK_DAG_IPC_TEST: FAIL\n");
+        return;
+    }
+
+    if (ipc_tests_passed == 7U) {
+        microkit_dbg_puts("INFINOS|IPC_TEST: PASS: 7 checks\n");
+    } else {
+        microkit_dbg_puts("INFINOS|IPC_TEST: FAIL: check count\n");
+        return;
+    }
 
     if (test_object_store()) {
         microkit_dbg_puts(

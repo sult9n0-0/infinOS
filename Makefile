@@ -31,13 +31,19 @@ $(BUILD_DIR):
 $(BUILD_DIR)/control.o: components/control/control.c interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/worker.o: components/worker/worker.c | $(BUILD_DIR)
+$(BUILD_DIR)/task_queue.o: components/worker/task_queue.c interfaces/task_queue.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD_DIR)/task_dag.o: components/worker/task_dag.c interfaces/task_dag.h interfaces/task_queue.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD_DIR)/worker.o: components/worker/worker.c interfaces/task_queue.h interfaces/task_dag.h interfaces/task_protocol.h interfaces/task_validation.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/control.elf: $(BUILD_DIR)/control.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
-$(BUILD_DIR)/worker.elf: $(BUILD_DIR)/worker.o
+$(BUILD_DIR)/worker.elf: $(BUILD_DIR)/worker.o $(BUILD_DIR)/task_queue.o $(BUILD_DIR)/task_dag.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD_DIR)/object_store_server.o: components/object_store/server.c interfaces/object_store.h interfaces/object_store_protocol.h interfaces/monitor_protocol.h | $(BUILD_DIR)
@@ -85,6 +91,12 @@ clean:
 
 HOST_CC := gcc
 
+$(BUILD_DIR)/test_task_dag: tests/unit/test_task_dag.c components/worker/task_dag.c interfaces/task_dag.h interfaces/task_queue.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/worker/task_dag.c tests/unit/test_task_dag.c -o $@
+
+$(BUILD_DIR)/test_task_queue: tests/unit/test_task_queue.c components/worker/task_queue.c interfaces/task_queue.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/worker/task_queue.c tests/unit/test_task_queue.c -o $@
+
 $(BUILD_DIR)/test_task_validation: tests/unit/test_task_validation.c interfaces/task_validation.h interfaces/task_protocol.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces $< -o $@
 
@@ -94,8 +106,10 @@ $(BUILD_DIR)/test_sha256: tests/unit/test_sha256.c components/object_store/sha25
 $(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
 
-test: $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security
+test: $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security
 	./$(BUILD_DIR)/test_task_validation
+	./$(BUILD_DIR)/test_task_queue
+	./$(BUILD_DIR)/test_task_dag
 	./$(BUILD_DIR)/test_sha256
 	./$(BUILD_DIR)/test_object_store
 

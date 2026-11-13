@@ -154,7 +154,6 @@ void init(void)
         return;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: runtime initialized\n");
 
     if (!wasm_runtime_register_natives(
             "infinos", native_symbols,
@@ -163,7 +162,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: native API registered\n");
 
     module = wasm_runtime_load(
         test_module, (uint32_t)sizeof(test_module),
@@ -176,7 +174,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: module loaded\n");
 
     module_inst = wasm_runtime_instantiate(
         module, WASM_STACK_SIZE, WASM_MODULE_HEAP_SIZE,
@@ -189,7 +186,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: module instantiated\n");
 
     memory = wasm_runtime_get_memory(module_inst, 0);
 
@@ -212,7 +208,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: one 64KiB memory page confirmed\n");
 
     if ((uintptr_t)memory_base != WASM_LINEAR_BASE) {
         microkit_dbg_puts("INFINOS|WASM: unexpected linear memory base\n");
@@ -221,7 +216,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: linear memory base confirmed\n");
 
     if (!wasm_runtime_validate_app_addr(
             module_inst, 0, sizeof(uint32_t))) {
@@ -235,7 +229,6 @@ void init(void)
         goto cleanup;
     }
 
-    microkit_dbg_puts("INFINOS|WASM: bounds validation passed\n");
     wasm_runtime_clear_exception(module_inst);
 
     function = wasm_runtime_lookup_function(module_inst, "run");

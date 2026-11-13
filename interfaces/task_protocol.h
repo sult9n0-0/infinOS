@@ -53,4 +53,33 @@ _Static_assert(sizeof(infinos_task_request_t) == 12,
 _Static_assert(sizeof(infinos_task_response_t) == 4,
                "Unexpected task response structure size");
 
-#endif
+
+/* M09 task queue management protocol */
+#define INFINOS_MSG_TASK_QUEUE 2U
+
+#define INFINOS_TASK_OP_SUBMIT   1U
+#define INFINOS_TASK_OP_DEQUEUE  2U
+#define INFINOS_TASK_OP_COMPLETE 3U
+#define INFINOS_TASK_OP_STATUS   4U
+
+#define INFINOS_STATUS_FULL       4U
+#define INFINOS_STATUS_NOT_FOUND  5U
+#define INFINOS_STATUS_BAD_STATE  6U
+
+#define INFINOS_TASK_QUEUE_REQUEST_WORDS 4U
+#define INFINOS_TASK_QUEUE_RESPONSE_WORDS 4U
+
+
+/* M10 two-stage task DAG protocol */
+#define INFINOS_MSG_TASK_DAG 3U
+
+#define INFINOS_DAG_OP_SUBMIT   1U
+#define INFINOS_DAG_OP_DEQUEUE  2U
+#define INFINOS_DAG_OP_COMPLETE 3U
+#define INFINOS_DAG_OP_STATUS   4U
+
+#define INFINOS_TASK_DAG_REQUEST_WORDS  6U
+#define INFINOS_TASK_DAG_RESPONSE_WORDS 4U
+
+
+#endif /* INFINOS_TASK_PROTOCOL_H */
