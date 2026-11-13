@@ -106,7 +106,8 @@ $(BUILD_DIR)/test_sha256: tests/unit/test_sha256.c components/object_store/sha25
 $(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
 
-test: $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security
+test: $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security $(BUILD_DIR)/test_cache
+	./$(BUILD_DIR)/test_cache
 	./$(BUILD_DIR)/test_task_validation
 	./$(BUILD_DIR)/test_task_queue
 	./$(BUILD_DIR)/test_task_dag
@@ -118,3 +119,6 @@ test-security:
 	python3 tests/security/test_capability_isolation.py
 
 .PHONY: test-security
+
+$(BUILD_DIR)/test_cache: tests/unit/test_cache.c components/cache/cache.c interfaces/cache.h interfaces/sha256.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/cache/cache.c components/object_store/object_store.c components/object_store/sha256.c tests/unit/test_cache.c -o $@
