@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 QEMU="${QEMU:-qemu-system-aarch64}"
-TIMEOUT="${QEMU_TIMEOUT:-30}"
+TIMEOUT="${QEMU_TIMEOUT:-90}"
 LOG="${QEMU_LOG:-build/qemu-regression.log}"
 PIDFILE="build/qemu-regression.pid"
 
@@ -45,32 +45,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "INFINOS|QEMU: waiting ${TIMEOUT}s (PID $QEMU_PID)"
-
-for ((i=0; i<TIMEOUT; i++)); do
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        break
-    fi
-    sleep 1
-done
-
-if kill -0 "$QEMU_PID" 2>/dev/null; then
-    echo "INFINOS|QEMU: stopping after test window"
-    kill -TERM "$QEMU_PID" 2>/dev/null || true
-    for ((i=0; i<3; i++)); do
-        kill -0 "$QEMU_PID" 2>/dev/null || break
-        sleep 1
-    done
-    kill -KILL "$QEMU_PID" 2>/dev/null || true
-fi
-
-wait "$QEMU_PID" 2>/dev/null || true
-trap - EXIT
-rm -f "$PIDFILE"
-
 required_markers=(
-    "INFINOS|TASK_QUEUE_IPC_TEST: PASS: 13 checks"
-    "INFINOS|TASK_DAG_IPC_TEST: PASS: 20 checks"
+    "INFINOS|TASK_QUEUE_IPC_TEST: PASS: 14 checks"
+    "INFINOS|TASK_DAG_IPC_TEST: PASS: 21 checks"
     "INFINOS|IPC_TEST: PASS: 7 checks"
     "INFINOS|OBJECT_STORE_TEST: PASS: invalid label"
     "INFINOS|OBJECT_STORE_TEST: PASS: invalid version"
@@ -84,6 +61,45 @@ required_markers=(
     "INFINOS|WASM: guest object_get and payload verification passed"
     "INFINOS|WASM: execution returned 42"
 )
+
+all_markers_present() {
+    local marker
+    for marker in "${required_markers[@]}"; do
+        grep -Fq -- "$marker" "$LOG" || return 1
+    done
+    return 0
+}
+
+echo "INFINOS|QEMU: waiting ${TIMEOUT}s (PID $QEMU_PID)"
+
+for ((i=0; i<TIMEOUT; i++)); do
+    if all_markers_present; then
+        echo "INFINOS|QEMU: all runtime markers observed after ${i}s"
+        break
+    fi
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+
+if kill -0 "$QEMU_PID" 2>/dev/null; then
+    if all_markers_present; then
+        echo "INFINOS|QEMU: stopping after test completion"
+    else
+        echo "INFINOS|QEMU: stopping after timeout"
+    fi
+    kill -TERM "$QEMU_PID" 2>/dev/null || true
+    for ((i=0; i<3; i++)); do
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL "$QEMU_PID" 2>/dev/null || true
+fi
+
+wait "$QEMU_PID" 2>/dev/null || true
+trap - EXIT
+rm -f "$PIDFILE"
 
 
 failed=0

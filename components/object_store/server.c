@@ -54,11 +54,14 @@ static uint32_t monitor_validate(
         microkit_mr_set((seL4_Uint8)(i + 3U), object_id[i]);
     }
 
+    microkit_dbg_puts("INFINOS|OBJECT_STORE: monitor IPC entering\n");
     microkit_msginfo response = microkit_ppcall(
+        /* marker */
         INFINOS_OBJECT_STORE_MONITOR_CHANNEL,
         microkit_msginfo_new(
             INFINOS_MONITOR_MSG,
             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS));
+    microkit_dbg_puts("INFINOS|OBJECT_STORE: monitor IPC returned\n");
 
     if (microkit_msginfo_get_label(response) != 0 ||
         microkit_msginfo_get_count(response) !=
@@ -122,6 +125,7 @@ microkit_msginfo protected(microkit_channel ch,
     }
 
     if (operation == INFINOS_OBJECT_STORE_OP_GET) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE: GET handler entered\n");
         if (count != INFINOS_OBJECT_STORE_GET_REQUEST_WORDS) {
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
         }

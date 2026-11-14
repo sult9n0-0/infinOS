@@ -6,6 +6,7 @@
 #include "task_queue.h"
 #include "task_dag.h"
 #include "object_store_protocol.h"
+#include "object_store.h"
 #include "wasm_control_protocol.h"
 #include "monitor_protocol.h"
 
@@ -18,6 +19,20 @@
 static uint64_t published_object_id[INFINOS_OBJECT_STORE_ID_WORDS];
 static int published_object_ready;
 static uint64_t published_lease_id;
+
+static void wait_monitor_ticks(uint64_t ticks)
+{
+    uint64_t start;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
+
+    while (1) {
+        uint64_t now;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        if (now - start >= ticks) {
+            break;
+        }
+    }
+}
 
 static int check_worker_request(uint32_t label,
                                 uint32_t count,
@@ -329,14 +344,18 @@ static uint32_t monitor_revoke(const uint64_t object_id[4])
     return (uint32_t)microkit_mr_get(0);
 }
 
-static int monitor_authorize_published_object(uint64_t duration_ticks)
+static int monitor_authorize_object(
+    const infinos_object_id_t object_id, uint64_t duration_ticks)
 {
     microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
 
     for (uint32_t i = 0; i < 4U; i++) {
-        microkit_mr_set((seL4_Uint8)(i + 2U),
-                        published_object_id[i]);
+        uint64_t word = 0U;
+        for (uint32_t byte = 0; byte < 8U; byte++) {
+            word |= (uint64_t)object_id[i * 8U + byte] << (byte * 8U);
+        }
+        microkit_mr_set((seL4_Uint8)(i + 2U), word);
     }
 
     microkit_mr_set(6, INFINOS_MONITOR_PERMISSION_READ);
@@ -356,6 +375,16 @@ static int monitor_authorize_published_object(uint64_t duration_ticks)
 
     published_lease_id = microkit_mr_get(1);
     return published_lease_id != 0U;
+}
+
+static int monitor_authorize_published_object(uint64_t duration_ticks)
+{
+    infinos_object_id_t object_id;
+    for (uint32_t i = 0; i < 32U; i++) {
+        object_id[i] = (uint8_t)(
+            published_object_id[i / 8U] >> ((i % 8U) * 8U));
+    }
+    return monitor_authorize_object(object_id, duration_ticks);
 }
 
 static int object_store_expect_denied(
@@ -759,13 +788,16 @@ static int test_object_store(void)
         return 0;
     }
 
-    if (!monitor_authorize_published_object(1U)) {
+    if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ)) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: short lease authorization\n");
         return 0;
     }
 
     uint64_t expired_lease_id = published_lease_id;
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: waiting for expiry\n");
+    wait_monitor_ticks(INFINOS_MONITOR_COUNTER_HZ + 1000U);
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: expiry wait finished\n");
 
     if (monitor_validate(published_object_id) !=
         INFINOS_MONITOR_STATUS_EXPIRED) {
@@ -786,12 +818,14 @@ static int test_object_store(void)
     microkit_dbg_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: expired lease denied; staging unchanged\n");
 
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: renewing after expiry\n");
     if (!monitor_authorize_published_object(
             INFINOS_MONITOR_COUNTER_HZ * 5U)) {
         microkit_dbg_puts(
             "INFINOS|MONITOR_TEST: FAIL: renew after expiry\n");
         return 0;
     }
+    microkit_dbg_puts("INFINOS|MONITOR_TEST: renewal completed\n");
 
     if (!object_store_expect_denied(
             0U, published_object_id, sizeof(sample))) {
@@ -813,6 +847,8 @@ static int test_object_store(void)
     }
     microkit_dbg_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: forged lease denied; staging unchanged\n");
+
+    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: zero and forged lease denied\n");
 
     /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
@@ -837,6 +873,11 @@ static int test_object_store(void)
             INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
         microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK ||
         microkit_mr_get(1) != sizeof(sample)) {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: GET response label/count/status/size = ");
+        microkit_dbg_put32(microkit_msginfo_get_label(get_response));
+        microkit_dbg_put32(microkit_msginfo_get_count(get_response));
+        microkit_dbg_put32((uint32_t)microkit_mr_get(0));
+        microkit_dbg_put32((uint32_t)microkit_mr_get(1));
         return 0;
     }
 
@@ -846,6 +887,7 @@ static int test_object_store(void)
         }
     }
 
+    if (!monitor_authorize_published_object(INFINOS_MONITOR_MAX_LEASE_TICKS)) return 0;
     return 1;
 }
 
@@ -884,6 +926,7 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     for (size_t i = 0; i < INFINOS_WASM_CONTROL_ID_WORDS; i++) {
         if (microkit_mr_get((seL4_Uint8)(i + 2U)) !=
             published_object_id[i]) {
+            microkit_dbg_puts("INFINOS|WASM: object ID mismatch\n");
             return wasm_control_respond(
                 INFINOS_WASM_CONTROL_STATUS_DENIED, 0);
         }
@@ -897,8 +940,10 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             INFINOS_WASM_CONTROL_STATUS_CAPACITY, 0);
     }
 
-    if (monitor_validate(published_object_id) !=
+    uint32_t lease_status = monitor_validate(published_object_id); if (lease_status !=
         INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts("INFINOS|WASM: monitor status = "); microkit_dbg_put32(lease_status); microkit_dbg_puts("\n");
+        microkit_dbg_puts("INFINOS|WASM: monitor lease validation denied\n");
         return wasm_control_respond(
             INFINOS_WASM_CONTROL_STATUS_DENIED, 0);
     }
@@ -961,6 +1006,105 @@ static uint32_t ipc_tests_passed;
     } while (0)
 
 
+static int check_worker_result_request(
+    uint32_t label,
+    uint32_t request_id,
+    infinos_status_t expected_status,
+    uint32_t *response_id,
+    uint32_t *response_value,
+    uint32_t *response_extra)
+{
+    if ((label != INFINOS_MSG_TASK_QUEUE &&
+         label != INFINOS_MSG_TASK_DAG) ||
+        !published_object_ready || request_id == 0U) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINOS_PROTOCOL_VERSION);
+    microkit_mr_set(1,
+        label == INFINOS_MSG_TASK_QUEUE
+            ? INFINOS_TASK_OP_COMMIT_RESULT
+            : INFINOS_DAG_OP_COMMIT_RESULT);
+    microkit_mr_set(2, request_id);
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), published_object_id[i]);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        0,
+        microkit_msginfo_new(label, INFINOS_TASK_RESULT_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_TASK_QUEUE_RESPONSE_WORDS) {
+        return 0;
+    }
+
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    uint32_t id = (uint32_t)microkit_mr_get(1);
+    uint32_t value = (uint32_t)microkit_mr_get(2);
+    uint32_t extra = (uint32_t)microkit_mr_get(3);
+
+    if (status != expected_status) {
+        return 0;
+    }
+
+    if (response_id != NULL) {
+        *response_id = id;
+    }
+    if (response_value != NULL) {
+        *response_value = value;
+    }
+    if (response_extra != NULL) {
+        *response_extra = extra;
+    }
+
+    return 1;
+}
+
+
+static int check_worker_get_result(
+    uint32_t label, uint32_t request_id,
+    infinos_object_id_t object_id)
+{
+    if ((label != INFINOS_MSG_TASK_QUEUE &&
+         label != INFINOS_MSG_TASK_DAG) || request_id == 0U) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINOS_PROTOCOL_VERSION);
+    microkit_mr_set(1, label == INFINOS_MSG_TASK_QUEUE
+        ? INFINOS_TASK_OP_GET_RESULT : INFINOS_DAG_OP_GET_RESULT);
+    microkit_mr_set(2, request_id);
+
+    for (uint32_t i = 3U; i < 7U; i++) {
+        microkit_mr_set((seL4_Uint8)i, 0U);
+    }
+
+    microkit_msginfo response = microkit_ppcall(
+        0, microkit_msginfo_new(label, INFINOS_TASK_RESULT_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_TASK_RESULT_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STATUS_OK ||
+        microkit_mr_get(1) != request_id) {
+        return 0;
+    }
+
+    for (uint32_t word = 0U; word < 4U; word++) {
+        uint64_t value = microkit_mr_get((seL4_Uint8)(word + 2U));
+        for (uint32_t byte = 0U; byte < 8U; byte++) {
+            object_id[word * 8U + byte] =
+                (uint8_t)(value >> (byte * 8U));
+        }
+    }
+
+    return 1;
+}
+
+
 static int test_task_queue_ipc(void)
 {
     uint32_t id = 0U, id2 = 0U, rid = 0U;
@@ -995,17 +1139,53 @@ static int test_task_queue_ipc(void)
            id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
            rid == id && value == INFINOS_TASK_RUNNING);
 
-    QCHECK("successful completion", INFINOS_TASK_OP_COMPLETE,
-           id, 1U, INFINOS_STATUS_OK, &rid, &value, &extra,
-           rid == id && value == INFINOS_TASK_COMPLETED);
+    if (!check_worker_result_request(
+            INFINOS_MSG_TASK_QUEUE, id, INFINOS_STATUS_OK,
+            &rid, &value, &extra) ||
+        rid != id || value != INFINOS_TASK_COMPLETED) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_TEST: FAIL: successful result commit\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_QUEUE_TEST: PASS: successful result commit\n");
+
+    infinos_object_id_t result_object_id;
+    if (!check_worker_get_result(
+            INFINOS_MSG_TASK_QUEUE, id, result_object_id)) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_TEST: FAIL: result retrieval\n");
+        return 0;
+    }
+    for (uint32_t i = 0U; i < 32U; i++) {
+        uint8_t expected = (uint8_t)(
+            published_object_id[i / 8U] >> ((i % 8U) * 8U));
+        if (result_object_id[i] != expected) {
+            microkit_dbg_puts(
+                "INFINOS|TASK_QUEUE_TEST: FAIL: result ID mismatch\n");
+            return 0;
+        }
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_QUEUE_TEST: PASS: result retrieval\n");
 
     QCHECK("completed status retained", INFINOS_TASK_OP_STATUS,
            id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
            rid == id && value == INFINOS_TASK_COMPLETED);
 
-    QCHECK("duplicate completion rejected", INFINOS_TASK_OP_COMPLETE,
-           id, 1U, INFINOS_STATUS_BAD_STATE, &rid, &value, &extra,
-           rid == id && value == INFINOS_TASK_COMPLETED);
+    if (!check_worker_result_request(
+            INFINOS_MSG_TASK_QUEUE, id, INFINOS_STATUS_BAD_STATE,
+            &rid, &value, &extra) ||
+        rid != id || value != INFINOS_TASK_COMPLETED) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_TEST: FAIL: duplicate result commit rejected\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_QUEUE_TEST: PASS: duplicate result commit rejected\n");
 
     QCHECK("empty queue", INFINOS_TASK_OP_DEQUEUE,
            0U, 0U, INFINOS_STATUS_NOT_FOUND, &rid, &value, &extra,
@@ -1034,12 +1214,12 @@ static int test_task_queue_ipc(void)
 
 #undef QCHECK
 
-    if (checks != 13U) {
+    if (checks != 14U) {
         microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL: check count\n");
         return 0;
     }
 
-    microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: PASS: 13 checks\n");
+    microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: PASS: 14 checks\n");
     return 1;
 }
 
@@ -1124,13 +1304,38 @@ static int test_task_dag_ipc(void)
             &rid, &value, &extra,
             rid == a_id && value == INFINOS_TASK_RUNNING);
 
-    DGCHECK("Stage A successful completion",
-            INFINOS_DAG_OP_COMPLETE,
-            a_id, 1U, 0U, 0U,
-            INFINOS_STATUS_OK,
-            &rid, &value, &extra,
-            rid == a_id && value == INFINOS_TASK_COMPLETED &&
-            extra == INFINOS_DAG_ACTIVE);
+    if (!check_worker_result_request(
+            INFINOS_MSG_TASK_DAG, a_id, INFINOS_STATUS_OK,
+            &rid, &value, &extra) ||
+        rid != a_id || value != INFINOS_TASK_COMPLETED ||
+        extra != INFINOS_DAG_ACTIVE) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_DAG_TEST: FAIL: Stage A result commit\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_DAG_TEST: PASS: Stage A result commit\n");
+
+    infinos_object_id_t dag_result_id;
+    if (!check_worker_get_result(
+            INFINOS_MSG_TASK_DAG, a_id, dag_result_id)) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_DAG_TEST: FAIL: Stage A result retrieval\n");
+        return 0;
+    }
+    for (uint32_t i = 0U; i < 32U; i++) {
+        uint8_t expected = (uint8_t)(
+            published_object_id[i / 8U] >> ((i % 8U) * 8U));
+        if (dag_result_id[i] != expected) {
+            microkit_dbg_puts(
+                "INFINOS|TASK_DAG_TEST: FAIL: Stage A result ID mismatch\n");
+            return 0;
+        }
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_DAG_TEST: PASS: Stage A result retrieval\n");
 
     DGCHECK("Stage B becomes queued",
             INFINOS_DAG_OP_STATUS,
@@ -1147,13 +1352,18 @@ static int test_task_dag_ipc(void)
             rid == b_id && value == INFINOS_TASK_ECHO &&
             extra == 42U);
 
-    DGCHECK("Stage B successful completion",
-            INFINOS_DAG_OP_COMPLETE,
-            b_id, 1U, 0U, 0U,
-            INFINOS_STATUS_OK,
-            &rid, &value, &extra,
-            rid == b_id && value == INFINOS_TASK_COMPLETED &&
-            extra == INFINOS_DAG_COMPLETED);
+    if (!check_worker_result_request(
+            INFINOS_MSG_TASK_DAG, b_id, INFINOS_STATUS_OK,
+            &rid, &value, &extra) ||
+        rid != b_id || value != INFINOS_TASK_COMPLETED ||
+        extra != INFINOS_DAG_COMPLETED) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_DAG_TEST: FAIL: Stage B result commit\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_DAG_TEST: PASS: Stage B result commit\n");
 
     DGCHECK("completed workflow status retained",
             INFINOS_DAG_OP_STATUS,
@@ -1219,14 +1429,14 @@ static int test_task_dag_ipc(void)
 
 #undef DGCHECK
 
-    if (checks != 20U) {
+    if (checks != 21U) {
         microkit_dbg_puts(
             "INFINOS|TASK_DAG_IPC_TEST: FAIL: check count\n");
         return 0;
     }
 
     microkit_dbg_puts(
-        "INFINOS|TASK_DAG_IPC_TEST: PASS: 20 checks\n");
+        "INFINOS|TASK_DAG_IPC_TEST: PASS: 21 checks\n");
     return 1;
 }
 
@@ -1276,6 +1486,16 @@ void init(void)
               INFINOS_TASK_ECHO, 43,
               INFINOS_STATUS_INVALID);
 
+    if (test_object_store()) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
+    } else {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
+        return;
+    }
+
+    microkit_dbg_puts("INFINOS|CONTROL: entering task queue test\n");
     if (!test_task_queue_ipc()) {
         microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL\n");
         return;
@@ -1293,13 +1513,6 @@ void init(void)
         return;
     }
 
-    if (test_object_store()) {
-        microkit_dbg_puts(
-            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
-    } else {
-        microkit_dbg_puts(
-            "INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
-    }
 }
 
 void notified(microkit_channel ch __attribute__((unused)))

@@ -179,11 +179,13 @@ static microkit_msginfo process_lease_request(uint32_t revoke)
         }
 
         if (now >= lease->expiry_ticks) {
+            microkit_dbg_puts("INFINOS|MONITOR: expiring lease\n");
             lease->active = 0U;
             return respond(INFINOS_MONITOR_STATUS_EXPIRED);
         }
 
         if (revoke) {
+            microkit_dbg_puts("INFINOS|MONITOR: revoking lease\n");
             lease->active = 0U;
         } else if ((lease->permissions &
                     INFINOS_MONITOR_PERMISSION_READ) == 0U) {
@@ -199,7 +201,10 @@ static microkit_msginfo process_lease_request(uint32_t revoke)
 microkit_msginfo protected(microkit_channel ch,
                            microkit_msginfo msginfo)
 {
-    if (ch > 1U) {
+    microkit_dbg_puts("INFINOS|MONITOR: request channel = ");
+    microkit_dbg_put32(ch);
+    microkit_dbg_puts("\n");
+    if (ch != 0U && ch != 1U && ch != 3U) {
         return respond(INFINOS_MONITOR_STATUS_DENIED);
     }
 

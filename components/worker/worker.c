@@ -1,11 +1,14 @@
 #include <microkit.h>
+#include <stdint.h>
 #include "task_protocol.h"
 #include "task_validation.h"
 #include "task_queue.h"
 #include "task_dag.h"
+#include "task_result.h"
 
 static infinos_task_queue_t task_queue;
 static infinos_task_dag_t task_dag;
+static infinos_task_result_table_t task_results;
 
 static microkit_msginfo queue_response(
     infinos_status_t status,
@@ -22,9 +25,144 @@ static microkit_msginfo queue_response(
         0, INFINOS_TASK_QUEUE_RESPONSE_WORDS);
 }
 
+static microkit_msginfo result_response(
+    infinos_status_t status,
+    uint32_t request_id,
+    const infinos_object_id_t object_id)
+{
+    microkit_mr_set(0, status);
+    microkit_mr_set(1, request_id);
+
+    for (uint32_t word = 0U; word < 4U; ++word) {
+        uint64_t value = 0U;
+
+        for (uint32_t byte = 0U; byte < 8U; ++byte) {
+            value |= (uint64_t)object_id[word * 8U + byte]
+                     << (byte * 8U);
+        }
+
+        microkit_mr_set((seL4_Uint8)(word + 2U), value);
+    }
+
+    return microkit_msginfo_new(
+        0, INFINOS_TASK_RESULT_RESPONSE_WORDS);
+}
+
+static int decode_result_digest(infinos_object_id_t object_id)
+{
+    for (uint32_t word = 0U; word < 4U; ++word) {
+        uint64_t value = microkit_mr_get((seL4_Uint8)(word + 3U));
+
+        for (uint32_t byte = 0U; byte < 8U; ++byte) {
+            object_id[word * 8U + byte] =
+                (uint8_t)(value >> (byte * 8U));
+        }
+    }
+
+    return 1;
+}
+
+static microkit_msginfo handle_queue_get_result(uint32_t request_id)
+{
+    infinos_object_id_t object_id = {0};
+    infinos_task_entry_t task;
+
+    if (request_id == 0U) {
+        return result_response(INFINOS_STATUS_INVALID, request_id, object_id);
+    }
+
+    if (!infinos_task_queue_get(&task_queue, request_id, &task)) {
+        return result_response(INFINOS_STATUS_NOT_FOUND, request_id, object_id);
+    }
+
+    if (task.state != INFINOS_TASK_COMPLETED) {
+        return result_response(INFINOS_STATUS_BAD_STATE, request_id, object_id);
+    }
+
+    if (infinos_task_result_get(
+            &task_results, INFINOS_TASK_RESULT_QUEUE,
+            request_id, object_id) != INFINOS_TASK_RESULT_OK) {
+        return result_response(INFINOS_STATUS_NOT_FOUND, request_id, object_id);
+    }
+
+    return result_response(INFINOS_STATUS_OK, request_id, object_id);
+}
+
+static microkit_msginfo handle_queue_result_request(seL4_Word count)
+{
+    if (count != INFINOS_TASK_RESULT_REQUEST_WORDS ||
+        count > INFINOS_IPC_MAX_WORDS) {
+        return queue_response(INFINOS_STATUS_INVALID, 0U, 0U, 0U);
+    }
+
+    uint32_t version = (uint32_t)microkit_mr_get(0);
+    uint32_t operation = (uint32_t)microkit_mr_get(1);
+    uint32_t request_id = (uint32_t)microkit_mr_get(2);
+
+    if (version != INFINOS_PROTOCOL_VERSION) {
+        return queue_response(
+            INFINOS_STATUS_UNSUPPORTED_VERSION, 0U, 0U, 0U);
+    }
+
+    if (request_id == 0U) {
+        return queue_response(INFINOS_STATUS_INVALID, request_id, 0U, 0U);
+    }
+
+    if (operation == INFINOS_TASK_OP_GET_RESULT) {
+        return handle_queue_get_result(request_id);
+    }
+
+    if (operation != INFINOS_TASK_OP_COMMIT_RESULT) {
+        return queue_response(INFINOS_STATUS_INVALID, request_id, 0U, 0U);
+    }
+
+    infinos_task_entry_t task;
+
+    if (!infinos_task_queue_get(&task_queue, request_id, &task)) {
+        return queue_response(
+            INFINOS_STATUS_NOT_FOUND, request_id, 0U, 0U);
+    }
+
+    if (task.state != INFINOS_TASK_RUNNING) {
+        return queue_response(
+            INFINOS_STATUS_BAD_STATE, request_id, task.state, 0U);
+    }
+
+    infinos_object_id_t object_id;
+    decode_result_digest(object_id);
+
+    infinos_task_result_status_t result_status =
+        infinos_task_result_commit(
+            &task_results,
+            INFINOS_TASK_RESULT_QUEUE,
+            request_id,
+            object_id);
+
+    if (result_status != INFINOS_TASK_RESULT_OK) {
+        uint32_t status =
+            result_status == INFINOS_TASK_RESULT_DUPLICATE
+                ? INFINOS_STATUS_BAD_STATE
+                : INFINOS_STATUS_INVALID;
+
+        return queue_response(status, request_id, task.state, 0U);
+    }
+
+    if (!infinos_task_queue_finish(&task_queue, request_id, 1)) {
+        return queue_response(
+            INFINOS_STATUS_BAD_STATE, request_id, task.state, 0U);
+    }
+
+    return queue_response(
+        INFINOS_STATUS_OK, request_id, INFINOS_TASK_COMPLETED, 0U);
+}
+
 static microkit_msginfo handle_queue_request(
     seL4_Word count)
 {
+    if (count == INFINOS_TASK_RESULT_REQUEST_WORDS) {
+        return handle_queue_result_request(count);
+    }
+
     if (count != INFINOS_TASK_QUEUE_REQUEST_WORDS ||
         count > INFINOS_IPC_MAX_WORDS) {
         return queue_response(INFINOS_STATUS_INVALID, 0U, 0U, 0U);
@@ -88,7 +226,7 @@ static microkit_msginfo handle_queue_request(
     }
 
     if (operation == INFINOS_TASK_OP_COMPLETE) {
-        if (arg1 == 0U || arg2 > 1U) {
+        if (arg1 == 0U || arg2 != 0U) {
             return queue_response(
                 INFINOS_STATUS_INVALID, 0U, 0U, 0U);
         }
@@ -159,8 +297,137 @@ static microkit_msginfo dag_response(
         0, INFINOS_TASK_DAG_RESPONSE_WORDS);
 }
 
+static microkit_msginfo handle_dag_get_result(uint32_t request_id)
+{
+    infinos_object_id_t object_id = {0};
+    infinos_task_dag_entry_t task;
+
+    if (request_id == 0U) {
+        return result_response(INFINOS_STATUS_INVALID, request_id, object_id);
+    }
+
+    if (!infinos_task_dag_get(&task_dag, request_id, &task)) {
+        return result_response(INFINOS_STATUS_NOT_FOUND, request_id, object_id);
+    }
+
+    if (task.state != INFINOS_TASK_COMPLETED) {
+        return result_response(INFINOS_STATUS_BAD_STATE, request_id, object_id);
+    }
+
+    if (infinos_task_result_get(
+            &task_results, INFINOS_TASK_RESULT_DAG,
+            request_id, object_id) != INFINOS_TASK_RESULT_OK) {
+        return result_response(INFINOS_STATUS_NOT_FOUND, request_id, object_id);
+    }
+
+    return result_response(INFINOS_STATUS_OK, request_id, object_id);
+}
+
+static microkit_msginfo handle_dag_result_request(seL4_Word count)
+{
+    if (count != INFINOS_TASK_RESULT_REQUEST_WORDS ||
+        count > INFINOS_IPC_MAX_WORDS) {
+        return dag_response(INFINOS_STATUS_INVALID, 0U, 0U, 0U);
+    }
+
+    uint32_t version = (uint32_t)microkit_mr_get(0);
+    uint32_t operation = (uint32_t)microkit_mr_get(1);
+    uint32_t request_id = (uint32_t)microkit_mr_get(2);
+
+    if (version != INFINOS_PROTOCOL_VERSION) {
+        return dag_response(
+            INFINOS_STATUS_UNSUPPORTED_VERSION, 0U, 0U, 0U);
+    }
+
+    if (request_id == 0U) {
+        return dag_response(INFINOS_STATUS_INVALID, request_id, 0U, 0U);
+    }
+
+    if (operation == INFINOS_DAG_OP_GET_RESULT) {
+        return handle_dag_get_result(request_id);
+    }
+
+    if (operation != INFINOS_DAG_OP_COMMIT_RESULT) {
+        return dag_response(INFINOS_STATUS_INVALID, request_id, 0U, 0U);
+    }
+
+    infinos_task_dag_entry_t task;
+
+    if (!infinos_task_dag_get(&task_dag, request_id, &task)) {
+        return dag_response(
+            INFINOS_STATUS_NOT_FOUND, request_id, 0U, task_dag.state);
+    }
+
+    if (task.state != INFINOS_TASK_RUNNING ||
+        task_dag.state != INFINOS_DAG_ACTIVE ||
+        task_dag.fifo_count != 0U) {
+        return dag_response(
+            INFINOS_STATUS_BAD_STATE,
+            request_id, task.state, task_dag.state);
+    }
+
+    if (task_dag.entries[0].request_id == request_id) {
+        if (task_dag.entries[1].state != INFINOS_TASK_BLOCKED) {
+            return dag_response(
+                INFINOS_STATUS_BAD_STATE,
+                request_id, task.state, task_dag.state);
+        }
+    } else if (task_dag.entries[1].request_id == request_id) {
+        if (task_dag.entries[0].state != INFINOS_TASK_COMPLETED) {
+            return dag_response(
+                INFINOS_STATUS_BAD_STATE,
+                request_id, task.state, task_dag.state);
+        }
+    } else {
+        return dag_response(
+            INFINOS_STATUS_NOT_FOUND,
+            request_id, task.state, task_dag.state);
+    }
+
+    infinos_object_id_t object_id;
+    decode_result_digest(object_id);
+
+    infinos_task_result_status_t result_status =
+        infinos_task_result_commit(
+            &task_results,
+            INFINOS_TASK_RESULT_DAG,
+            request_id,
+            object_id);
+
+    if (result_status != INFINOS_TASK_RESULT_OK) {
+        uint32_t status =
+            result_status == INFINOS_TASK_RESULT_DUPLICATE
+                ? INFINOS_STATUS_BAD_STATE
+                : INFINOS_STATUS_INVALID;
+
+        return dag_response(
+            status, request_id, task.state, task_dag.state);
+    }
+
+    if (!infinos_task_dag_complete(&task_dag, request_id, 1)) {
+        return dag_response(
+            INFINOS_STATUS_BAD_STATE,
+            request_id, task.state, task_dag.state);
+    }
+
+    if (!infinos_task_dag_get(&task_dag, request_id, &task)) {
+        return dag_response(
+            INFINOS_STATUS_NOT_FOUND, request_id, 0U, task_dag.state);
+    }
+
+    return dag_response(
+        INFINOS_STATUS_OK,
+        request_id,
+        task.state,
+        task_dag.state);
+}
+
 static microkit_msginfo handle_dag_request(seL4_Word count)
 {
+    if (count == INFINOS_TASK_RESULT_REQUEST_WORDS) {
+        return handle_dag_result_request(count);
+    }
+
     if (count != INFINOS_TASK_DAG_REQUEST_WORDS ||
         count > INFINOS_IPC_MAX_WORDS) {
         return dag_response(INFINOS_STATUS_INVALID, 0U, 0U, 0U);
@@ -236,7 +503,7 @@ static microkit_msginfo handle_dag_request(seL4_Word count)
     }
 
     if (operation == INFINOS_DAG_OP_COMPLETE) {
-        if (arg1 == 0U || arg2 > 1U ||
+        if (arg1 == 0U || arg2 != 0U ||
             arg3 != 0U || arg4 != 0U) {
             return dag_response(
                 INFINOS_STATUS_INVALID, 0U, 0U, 0U);
@@ -346,6 +613,7 @@ void init(void)
 {
     infinos_task_queue_init(&task_queue);
     infinos_task_dag_init(&task_dag);
+    infinos_task_result_init(&task_results);
     microkit_dbg_puts("INFINOS|WORKER: passive server ready\n");
 }
 
