@@ -46,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 
 required_markers=(
-    "INFINOS|TASK_QUEUE_IPC_TEST: PASS: 14 checks"
+    "INFINOS|TASK_QUEUE_IPC_TEST: PASS: 16 checks"
     "INFINOS|TASK_DAG_IPC_TEST: PASS: 21 checks"
     "INFINOS|IPC_TEST: PASS: 7 checks"
     "INFINOS|OBJECT_STORE_TEST: PASS: invalid label"

@@ -1066,6 +1066,7 @@ static int check_worker_result_request(
 
 static int check_worker_get_result(
     uint32_t label, uint32_t request_id,
+    infinos_status_t expected_status,
     infinos_object_id_t object_id)
 {
     if ((label != INFINOS_MSG_TASK_QUEUE &&
@@ -1088,9 +1089,13 @@ static int check_worker_get_result(
     if (microkit_msginfo_get_label(response) != 0 ||
         microkit_msginfo_get_count(response) !=
             INFINOS_TASK_RESULT_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINOS_STATUS_OK ||
+        microkit_mr_get(0) != expected_status ||
         microkit_mr_get(1) != request_id) {
         return 0;
+    }
+
+    if (expected_status != INFINOS_STATUS_OK) {
+        return 1;
     }
 
     for (uint32_t word = 0U; word < 4U; word++) {
@@ -1110,6 +1115,7 @@ static int test_task_queue_ipc(void)
     uint32_t id = 0U, id2 = 0U, rid = 0U;
     uint32_t value = 0U, extra = 0U;
     uint32_t checks = 0U;
+    infinos_object_id_t result_object_id;
 
 #define QCHECK(name, op, a, b, status, oi, ov, oe, condition) \
     do { \
@@ -1131,6 +1137,29 @@ static int test_task_queue_ipc(void)
            id, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
            rid == id && value == INFINOS_TASK_QUEUED);
 
+    if (!check_worker_result_request(
+            INFINOS_MSG_TASK_QUEUE, id, INFINOS_STATUS_BAD_STATE,
+            &rid, &value, &extra) ||
+        rid != id || value != INFINOS_TASK_QUEUED) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_TEST: FAIL: queued result commit rejected\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_QUEUE_TEST: PASS: queued result commit rejected\n");
+
+    if (!check_worker_get_result(
+            INFINOS_MSG_TASK_QUEUE, id, INFINOS_STATUS_BAD_STATE,
+            result_object_id)) {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_TEST: FAIL: queued result not exposed\n");
+        return 0;
+    }
+    checks++;
+    microkit_dbg_puts(
+        "INFINOS|TASK_QUEUE_TEST: PASS: queued result not exposed\n");
+
     QCHECK("FIFO dequeue", INFINOS_TASK_OP_DEQUEUE,
            0U, 0U, INFINOS_STATUS_OK, &rid, &value, &extra,
            rid == id && value == INFINOS_TASK_ECHO && extra == 42U);
@@ -1151,9 +1180,9 @@ static int test_task_queue_ipc(void)
     microkit_dbg_puts(
         "INFINOS|TASK_QUEUE_TEST: PASS: successful result commit\n");
 
-    infinos_object_id_t result_object_id;
     if (!check_worker_get_result(
-            INFINOS_MSG_TASK_QUEUE, id, result_object_id)) {
+            INFINOS_MSG_TASK_QUEUE, id, INFINOS_STATUS_OK,
+            result_object_id)) {
         microkit_dbg_puts(
             "INFINOS|TASK_QUEUE_TEST: FAIL: result retrieval\n");
         return 0;
@@ -1214,12 +1243,12 @@ static int test_task_queue_ipc(void)
 
 #undef QCHECK
 
-    if (checks != 14U) {
+    if (checks != 16U) {
         microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL: check count\n");
         return 0;
     }
 
-    microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: PASS: 14 checks\n");
+    microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: PASS: 16 checks\n");
     return 1;
 }
 
@@ -1319,7 +1348,8 @@ static int test_task_dag_ipc(void)
 
     infinos_object_id_t dag_result_id;
     if (!check_worker_get_result(
-            INFINOS_MSG_TASK_DAG, a_id, dag_result_id)) {
+            INFINOS_MSG_TASK_DAG, a_id, INFINOS_STATUS_OK,
+            dag_result_id)) {
         microkit_dbg_puts(
             "INFINOS|TASK_DAG_TEST: FAIL: Stage A result retrieval\n");
         return 0;
