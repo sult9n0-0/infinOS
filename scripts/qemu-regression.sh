@@ -112,6 +112,12 @@ for marker in "${required_markers[@]}"; do
     fi
 done
 
+if grep -Eq 'INFINOS\|[^[:cntrl:]]*FAIL' "$LOG"; then
+    echo "FAIL: runtime failure marker detected"
+    grep -E 'INFINOS\|[^[:cntrl:]]*FAIL' "$LOG"
+    failed=1
+fi
+
 if (( failed )); then
     echo "INFINOS|QEMU: FAIL"
     tail -n 100 "$LOG"
