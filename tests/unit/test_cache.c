@@ -46,6 +46,17 @@ int main(void)
     other.object_id[0] ^= 1U;
     assert(infinos_cache_lookup(&cache, &other) == INFINOS_CACHE_MISS);
 
+    const uint8_t changed_input[] = "input-v2";
+    infinos_object_id_t changed_id;
+
+    assert(infinos_object_store_put(changed_input, sizeof(changed_input),
+                                    changed_id) == INFINOS_OBJECT_OK);
+    other = key;
+    for (size_t i = 0; i < INFINOS_SHA256_DIGEST_SIZE; ++i) {
+        other.object_id[i] = changed_id[i];
+    }
+    assert(infinos_cache_lookup(&cache, &other) == INFINOS_CACHE_MISS);
+
     assert(infinos_cache_insert(&cache, &key, result_id) ==
            INFINOS_CACHE_HIT);
 
