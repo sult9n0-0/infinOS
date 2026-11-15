@@ -15,6 +15,14 @@ PICOLIBC_LIB_DIR ?= /usr/lib/picolibc/aarch64-linux-gnu/lib
 LIBGCC ?= /usr/lib/gcc-cross/aarch64-linux-gnu/15/libgcc.a
 WAMR_BUILD_JOBS ?= 2
 
+WASM_CC ?= clang
+WASM_CFLAGS := --target=wasm32-unknown-unknown -O2 -ffreestanding -nostdlib
+WASM_LDFLAGS := -Wl,--no-entry -Wl,--export=run \
+                -Wl,--allow-undefined \
+                -Wl,-z,stack-size=4096 \
+                -Wl,--initial-memory=65536 \
+                -Wl,--max-memory=65536
+
 WAMR_INCLUDES := -I$(WAMR_DIR)/core/iwasm/include \
                  -I$(WAMR_DIR)/core/shared/platform/include
 
@@ -70,6 +78,12 @@ $(BUILD_DIR)/monitor.elf: $(BUILD_DIR)/monitor.o
 $(WAMR_ARCHIVE):
 	cmake -S $(WAMR_DIR) -B $(WAMR_BUILD_DIR) -DWAMR_BUILD_LIBC_BUILTIN=0
 	cmake --build $(WAMR_BUILD_DIR) --target vmlib -j$(WAMR_BUILD_JOBS)
+
+$(BUILD_DIR)/guest_module.wasm: components/wasm/test_module.c | $(BUILD_DIR)
+	$(WASM_CC) $(WASM_CFLAGS) $(WASM_LDFLAGS) $< -o $@
+
+components/wasm/guest_module.h: $(BUILD_DIR)/guest_module.wasm scripts/embed-wasm.py
+	python3 scripts/embed-wasm.py $< $@
 
 $(BUILD_DIR)/wasm.o: components/wasm/wasm.c components/wasm/guest_module.h interfaces/wasm_control_protocol.h $(WAMR_ARCHIVE) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(WAMR_INCLUDES) $< -o $@

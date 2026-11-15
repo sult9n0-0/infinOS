@@ -21,17 +21,38 @@ int run(void)
         'i','m','m','u','t','a','b','l','e'
     };
 
+    uint8_t denied_id[32];
+
+    for (uint32_t i = 0; i < sizeof(data); i++) {
+        data[i] = 0xA5;
+        denied_id[i] = object_id[i];
+    }
+    denied_id[0] ^= 1U;
+    actual_size = 0xFFFFFFFFU;
+
+    if (object_get((uint32_t)(uintptr_t)denied_id,
+                   (uint32_t)(uintptr_t)data, sizeof(data),
+                   (uint32_t)(uintptr_t)&actual_size) != -4)
+        return -1;
+
+    if (actual_size != 0)
+        return -2;
+
+    for (uint32_t i = 0; i < sizeof(data); i++)
+        if (data[i] != 0xA5)
+            return -3;
+
     if (object_get((uint32_t)(uintptr_t)object_id,
                    (uint32_t)(uintptr_t)data, sizeof(data),
                    (uint32_t)(uintptr_t)&actual_size) != 0)
-        return -1;
+        return -4;
 
     if (actual_size != sizeof(expected))
-        return -2;
+        return -5;
 
     for (uint32_t i = 0; i < sizeof(expected); i++)
         if (data[i] != expected[i])
-            return -3;
+            return -6;
 
     return 42;
 }
