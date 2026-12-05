@@ -18,6 +18,7 @@ WAMR_BUILD_JOBS ?= 2
 WASM_CC ?= clang
 WASM_CFLAGS := --target=wasm32-unknown-unknown -O2 -ffreestanding -nostdlib
 WASM_LDFLAGS := -Wl,--no-entry -Wl,--export=run \
+                -Wl,--export=run_bad_id_offset \
                 -Wl,--allow-undefined \
                 -Wl,-z,stack-size=4096 \
                 -Wl,--initial-memory=65536 \
@@ -36,7 +37,7 @@ all: $(BUILD_DIR)/loader.img
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/control.o: components/control/control.c interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/control.o: components/control/control.c interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h components/control/console_font.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/task_queue.o: components/worker/task_queue.c interfaces/task_queue.h | $(BUILD_DIR)
@@ -69,6 +70,18 @@ $(BUILD_DIR)/sha256.o: components/object_store/sha256.c interfaces/sha256.h | $(
 $(BUILD_DIR)/object_store.elf: $(BUILD_DIR)/object_store_server.o $(BUILD_DIR)/object_store_core.o $(BUILD_DIR)/sha256.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
+$(BUILD_DIR)/filesystem_server.o: components/filesystem/server.c components/filesystem/filesystem.h interfaces/filesystem_protocol.h interfaces/object_store_protocol.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
+$(BUILD_DIR)/filesystem_string.o: components/filesystem/string.c components/filesystem/string.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
+$(BUILD_DIR)/filesystem_core.o: components/filesystem/filesystem.c components/filesystem/filesystem.h components/filesystem/string.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
+$(BUILD_DIR)/filesystem.elf: $(BUILD_DIR)/filesystem_server.o $(BUILD_DIR)/filesystem_core.o $(BUILD_DIR)/filesystem_string.o
+	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
+
 $(BUILD_DIR)/monitor.o: components/monitor/monitor.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -94,7 +107,7 @@ $(BUILD_DIR)/wasm.elf: $(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE)
 		$(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE) \
 		-lmicrokit -lc -lm $(LIBGCC) -o $@
 
-$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/object_store.elf $(BUILD_DIR)/monitor.elf system/infinos.system
+$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/object_store.elf $(BUILD_DIR)/filesystem.elf $(BUILD_DIR)/monitor.elf system/infinos.system
 	$(MICROKIT_SDK)/bin/microkit system/infinos.system \
 		--search-path $(BUILD_DIR) \
 		--board $(MICROKIT_BOARD) \
@@ -123,10 +136,14 @@ $(BUILD_DIR)/test_task_validation: tests/unit/test_task_validation.c interfaces/
 $(BUILD_DIR)/test_sha256: tests/unit/test_sha256.c components/object_store/sha256.c interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c tests/unit/test_sha256.c -o $@
 
+$(BUILD_DIR)/test_filesystem: tests/unit/test_filesystem.c components/filesystem/filesystem.c components/filesystem/filesystem.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem $^ -o $@
+
 $(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
 
-test: $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security $(BUILD_DIR)/test_cache
+test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security $(BUILD_DIR)/test_cache
+	./$(BUILD_DIR)/test_filesystem
 	./$(BUILD_DIR)/test_task_result
 	./$(BUILD_DIR)/test_cache
 	./$(BUILD_DIR)/test_task_validation

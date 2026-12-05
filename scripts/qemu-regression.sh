@@ -46,6 +46,7 @@ cleanup() {
 trap cleanup EXIT
 
 required_markers=(
+    "INFINOS|INFINFS_TEST: PASS: create/write/lookup/authorize/read"
     "INFINOS|TASK_QUEUE_IPC_TEST: PASS: 16 checks"
     "INFINOS|TASK_DAG_IPC_TEST: PASS: 21 checks"
     "INFINOS|IPC_TEST: PASS: 7 checks"
@@ -60,6 +61,7 @@ required_markers=(
     "INFINOS|MONITOR_TEST: PASS: lease expired"
     "INFINOS|WASM: guest object_get and payload verification passed"
     "INFINOS|WASM: execution returned 42"
+    "INFINOS|WASM: invalid ID offset rejected"
 )
 
 all_markers_present() {

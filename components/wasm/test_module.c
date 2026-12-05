@@ -56,3 +56,9 @@ int run(void)
 
     return 42;
 }
+
+__attribute__((export_name("run_bad_id_offset")))
+int run_bad_id_offset(void)
+{
+    return object_get(65536U, 64U, 32U, 128U);
+}

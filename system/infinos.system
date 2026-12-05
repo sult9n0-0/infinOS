@@ -7,6 +7,10 @@
     <memory_region name="object_store_staging" size="0x10000"/>
     <!-- Separate transfer buffer shared only by Control and WASM. -->
     <memory_region name="wasm_control_staging" size="0x10000"/>
+    <!-- Control <-> InfinFS transfer buffer. -->
+    <memory_region name="filesystem_control_staging" size="0x10000"/>
+    <!-- InfinFS <-> Object Store transfer buffer. -->
+    <memory_region name="filesystem_object_store_staging" size="0x10000"/>
     <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
     <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
     <memory_region name="framebuffer" size="0x400000" page_size="0x200000"/>
@@ -14,6 +18,12 @@
     <memory_region name="fwcfg_dma" size="0x1000"/>
     <!-- QEMU FW_CFG MMIO registers. -->
     <memory_region name="fwcfg" size="0x1000" phys_addr="0x09020000"/>
+    <!-- VirtIO keyboard MMIO register page. -->
+    <memory_region name="virtio_keyboard" size="0x1000"
+                   phys_addr="0x0A003000"/>
+    <!-- Contiguous DMA memory for the legacy VirtIO event queue. -->
+    <memory_region name="virtio_keyboard_queue" size="0x200000"
+                   page_size="0x200000"/>
     <domains>
         <domain name="monitor" id="0"/>
         <domain name="control" id="1"/>
@@ -21,9 +31,11 @@
         <domain name="observer" id="3"/>
         <domain name="wasm" id="4"/>
         <domain name="object_store" id="5"/>
+        <domain name="infinfs" id="6"/>
         <domain_schedule>
             <schedule_entry domain="worker" duration="8000 us"/>
             <schedule_entry domain="object_store" duration="4000 us"/>
+            <schedule_entry domain="infinfs" duration="4000 us"/>
             <schedule_entry domain="control" duration="8000 us"/>
             <schedule_entry domain="monitor" duration="4000 us"/>
             <schedule_entry domain="observer" duration="4000 us"/>
@@ -36,12 +48,22 @@
         <program_image path="control.elf"/>
         <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
         <map mr="wasm_control_staging" vaddr="0xA000000" perms="rw"/>
+        <map mr="filesystem_control_staging" vaddr="0x11000000" perms="rw"/>
         <map mr="uart" vaddr="0xB000000" perms="rw" cached="false" setvar_vaddr="uart_regs"/>
         <map mr="framebuffer" vaddr="0xC000000" perms="rw" setvar_vaddr="framebuffer_vaddr"/>
         <map mr="fwcfg_dma" vaddr="0xD000000" perms="rw" setvar_vaddr="fwcfg_dma_vaddr"/>
         <map mr="fwcfg" vaddr="0xE000000" perms="rw" cached="false" setvar_vaddr="fwcfg_regs"/>
         <setvar symbol="framebuffer_paddr" region_paddr="framebuffer"/>
         <setvar symbol="fwcfg_dma_paddr" region_paddr="fwcfg_dma"/>
+        <map mr="virtio_keyboard" vaddr="0xF000000"
+             perms="rw" cached="false"
+             setvar_vaddr="virtio_keyboard_vaddr"/>
+        <map mr="virtio_keyboard_queue" vaddr="0x10000000"
+             perms="rw"
+             setvar_vaddr="virtio_keyboard_queue_vaddr"/>
+        <setvar symbol="virtio_keyboard_queue_paddr"
+                region_paddr="virtio_keyboard_queue"/>
+        <irq irq="79" id="5"/>
         <irq irq="33" id="4"/>
     </protection_domain>
 
@@ -49,9 +71,16 @@
         <program_image path="worker.elf"/>
     </protection_domain>
 
-    <protection_domain name="object_store" domain="object_store" priority="100" passive="true" stack_size="0x10000">
+    <protection_domain name="object_store" domain="object_store" priority="101" passive="true" stack_size="0x10000">
         <program_image path="object_store.elf"/>
         <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
+        <map mr="filesystem_object_store_staging" vaddr="0x12000000" perms="rw"/>
+    </protection_domain>
+
+    <protection_domain name="infinfs" domain="infinfs" priority="100" passive="true" stack_size="0x10000">
+        <program_image path="filesystem.elf"/>
+        <map mr="filesystem_control_staging" vaddr="0x11000000" perms="rw"/>
+        <map mr="filesystem_object_store_staging" vaddr="0x12000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="wasm" domain="wasm" priority="90" stack_size="0x10000">
@@ -87,6 +116,14 @@
     <channel>
         <end pd="object_store" id="1" pp="true"/>
         <end pd="infinos_monitor" id="1"/>
+    </channel>
+    <channel>
+        <end pd="control" id="6" pp="true"/>
+        <end pd="infinfs" id="0"/>
+    </channel>
+    <channel>
+        <end pd="infinfs" id="1" pp="true"/>
+        <end pd="object_store" id="2"/>
     </channel>
 
 </system>

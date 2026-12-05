@@ -1,0 +1,12 @@
+InfinOS console font
+====================
+
+Font: Lat38-VGA8.psf.gz
+Original source: Debian console-setup-linux package
+Source path: /usr/share/consolefonts/Lat38-VGA8.psf.gz
+
+The copyright.fonts documentation distributed with console-setup-linux states:
+
+"All console fonts are public domain by nature."
+
+Only the 256-glyph, 8x8 bitmap portion is embedded in console_font.h. The Unicode mapping table is not included.

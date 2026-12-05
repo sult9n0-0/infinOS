@@ -38,5 +38,6 @@ infinos_object_status_t
 infinos_object_store_verify(const infinos_object_id_t object_id);
 
 size_t infinos_object_store_count(void);
+size_t infinos_object_store_bytes_used(void);
 
 #endif

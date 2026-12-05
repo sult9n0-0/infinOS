@@ -263,6 +263,44 @@ void init(void)
     microkit_dbg_put32(result[0]);
     microkit_dbg_puts("\n");
 
+
+    function = wasm_runtime_lookup_function(
+        module_inst, "run_bad_id_offset");
+
+    if (function == NULL) {
+        microkit_dbg_puts("INFINOS|WASM: bad ID test export missing\n");
+        goto cleanup;
+    }
+
+    wasm_runtime_clear_exception(module_inst);
+
+    if (wasm_runtime_call_wasm(exec_env, function, 0, result)) {
+        microkit_dbg_puts("INFINOS|WASM: invalid ID offset accepted\n");
+        goto cleanup;
+    }
+
+    const char *exception = wasm_runtime_get_exception(module_inst);
+    const char expected[] = "Exception: out of bounds memory access";
+    uint32_t i = 0;
+    while (expected[i] != '\0' &&
+           exception != NULL && exception[i] == expected[i])
+        i++;
+    if (expected[i] != '\0' ||
+        exception == NULL || exception[i] != '\0') {
+        microkit_dbg_puts("INFINOS|WASM: actual exception: ");
+        if (exception != NULL) {
+            microkit_dbg_puts(exception);
+        } else {
+            microkit_dbg_puts("(null)");
+        }
+        microkit_dbg_puts("\n");
+        microkit_dbg_puts("INFINOS|WASM: unexpected invalid ID exception\n");
+        goto cleanup;
+    }
+
+    microkit_dbg_puts("INFINOS|WASM: invalid ID offset rejected\n");
+    wasm_runtime_clear_exception(module_inst);
+
 cleanup:
     if (exec_env != NULL) {
         wasm_runtime_destroy_exec_env(exec_env);
@@ -277,6 +315,8 @@ cleanup:
     }
 
     wasm_runtime_destroy();
+
+    microkit_dbg_puts("\r\ninfinos> ");
 }
 
 void notified(microkit_channel ch)

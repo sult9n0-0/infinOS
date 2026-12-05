@@ -6,8 +6,11 @@
 #include "object_store_protocol.h"
 #include "monitor_protocol.h"
 
-#define STAGING_BUFFER \
+#define CONTROL_STAGING_BUFFER \
     ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
+
+#define FILESYSTEM_STAGING_BUFFER \
+    ((uint8_t *)(uintptr_t)INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_ADDRESS)
 
 static void id_to_words(const infinos_object_id_t id, uint64_t words[4])
 {
@@ -75,7 +78,13 @@ static uint32_t monitor_validate(
 microkit_msginfo protected(microkit_channel ch,
                            microkit_msginfo msginfo)
 {
-    if (ch != 0U) {
+    uint8_t *staging_buffer;
+
+    if (ch == 0U) {
+        staging_buffer = CONTROL_STAGING_BUFFER;
+    } else if (ch == INFINOS_OBJECT_STORE_FILESYSTEM_ENDPOINT) {
+        staging_buffer = FILESYSTEM_STAGING_BUFFER;
+    } else {
         return respond(INFINOS_OBJECT_STORE_STATUS_DENIED, 1);
     }
 
@@ -93,6 +102,28 @@ microkit_msginfo protected(microkit_channel ch,
         return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
     }
 
+    if (operation == INFINOS_OBJECT_STORE_OP_STATS) {
+        if (count != INFINOS_OBJECT_STORE_STATS_REQUEST_WORDS) {
+            return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
+        }
+
+        microkit_mr_set(0, INFINOS_OBJECT_STORE_STATUS_OK);
+        microkit_mr_set(1, infinos_object_store_count());
+        microkit_mr_set(2, INFINOS_OBJECT_STORE_MAX_OBJECTS);
+        microkit_mr_set(3, infinos_object_store_bytes_used());
+        microkit_mr_set(
+            4,
+            INFINOS_OBJECT_STORE_MAX_OBJECTS *
+            INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE);
+        microkit_mr_set(
+            5,
+            INFINOS_OBJECT_STORE_MAX_OBJECTS -
+            infinos_object_store_count());
+
+        return microkit_msginfo_new(
+            0, INFINOS_OBJECT_STORE_STATS_RESPONSE_WORDS);
+    }
+
     if (operation == INFINOS_OBJECT_STORE_OP_PUT) {
         if (count != INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS) {
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
@@ -100,13 +131,15 @@ microkit_msginfo protected(microkit_channel ch,
 
         const uint32_t size = (uint32_t)microkit_mr_get(2);
 
-        if (size > INFINOS_OBJECT_STORE_STAGING_SIZE) {
+        if (size > (ch == 0U
+                ? INFINOS_OBJECT_STORE_STAGING_SIZE
+                : INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_SIZE)) {
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
         }
 
         infinos_object_id_t object_id;
         infinos_object_status_t status = infinos_object_store_put(
-            STAGING_BUFFER, size, object_id);
+            staging_buffer, size, object_id);
 
         if (status != INFINOS_OBJECT_OK) {
             return respond((uint32_t)status, 1);
@@ -159,12 +192,14 @@ microkit_msginfo protected(microkit_channel ch,
             return respond((uint32_t)status, 1);
         }
 
-        if (object_size > INFINOS_OBJECT_STORE_STAGING_SIZE) {
+        if (object_size > (ch == 0U
+                ? INFINOS_OBJECT_STORE_STAGING_SIZE
+                : INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_SIZE)) {
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
         }
 
         for (size_t i = 0; i < object_size; i++) {
-            STAGING_BUFFER[i] = object_data[i];
+            staging_buffer[i] = object_data[i];
         }
 
         microkit_mr_set(0, INFINOS_OBJECT_STORE_STATUS_OK);

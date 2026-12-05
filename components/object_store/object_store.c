@@ -182,3 +182,18 @@ size_t infinos_object_store_count(void)
 {
     return object_store.object_count;
 }
+
+size_t infinos_object_store_bytes_used(void)
+{
+    size_t total = 0U;
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_MAX_OBJECTS; ++i) {
+        const object_slot_t *slot = &object_store.slots[i];
+
+        if (slot->published == OBJECT_PUBLISHED) {
+            total += slot->size;
+        }
+    }
+
+    return total;
+}

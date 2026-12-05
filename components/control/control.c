@@ -9,6 +9,8 @@
 #include "object_store.h"
 #include "wasm_control_protocol.h"
 #include "monitor_protocol.h"
+#include "filesystem_protocol.h"
+#include "console_font.h"
 
 uintptr_t uart_regs;
 
@@ -18,6 +20,10 @@ uintptr_t framebuffer_paddr;
 uintptr_t fwcfg_dma_vaddr;
 uintptr_t fwcfg_dma_paddr;
 uintptr_t fwcfg_regs;
+uintptr_t virtio_keyboard_vaddr;
+uintptr_t virtio_keyboard_queue_vaddr;
+uintptr_t virtio_keyboard_queue_paddr;
+
 #define UART_DR   0x000
 #define UART_FR   0x018
 #define UART_IBRD 0x024
@@ -58,79 +64,18 @@ static void uart_puts(const char *s)
     }
 }
 
-static int uart_command_is(const char *command)
-{
-    size_t i = 0U;
-
-    while (command[i] != '\0') {
-        if (i >= uart_input_length ||
-            uart_input[i] != command[i]) {
-            return 0;
-        }
-        i++;
-    }
-
-    return i == uart_input_length;
-}
-
 static void uart_put_u64(uint64_t value)
 {
     char digits[20];
-    size_t length = 0U;
+    size_t n = 0U;
 
     do {
-        digits[length++] = (char)('0' + (value % 10U));
+        digits[n++] = (char)('0' + value % 10U);
         value /= 10U;
     } while (value != 0U);
 
-    while (length > 0U) {
-        uart_putc(digits[--length]);
-    }
-}
-
-static void uart_storage_command(void)
-{
-    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
-    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_STATS);
-
-    microkit_msginfo response = microkit_ppcall(
-        INFINOS_OBJECT_STORE_CHANNEL,
-        microkit_msginfo_new(
-            INFINOS_OBJECT_STORE_MSG,
-            INFINOS_OBJECT_STORE_STATS_REQUEST_WORDS));
-
-    if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) !=
-            INFINOS_OBJECT_STORE_STATS_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
-        uart_puts("Storage statistics unavailable.\r\n");
-        return;
-    }
-
-    uart_puts("INFINOS OBJECT STORAGE (IN-MEMORY)\r\n");
-    uart_puts("Objects: ");
-    uart_put_u64(microkit_mr_get(1));
-    uart_putc('/');
-    uart_put_u64(microkit_mr_get(2));
-    uart_puts("\r\nPayload used: ");
-    uart_put_u64(microkit_mr_get(3));
-    uart_puts(" bytes\r\nPayload capacity: ");
-    uart_put_u64(microkit_mr_get(4));
-    uart_puts(" bytes\r\nFree object slots: ");
-    uart_put_u64(microkit_mr_get(5));
-    uart_puts("\r\n");
-}
-
-static void uart_memory_command(void)
-{
-    uart_puts("INFINOS MEMORY CONFIGURATION\r\n");
-    uart_puts("WASM allocator pool: 16 MiB\r\n");
-    uart_puts("WASM linear memory: 64 MiB\r\n");
-    uart_puts("Object Store staging: 65536 bytes\r\n");
-    uart_puts("WASM-Control staging: 65536 bytes\r\n");
-    uart_puts("UART device mapping: 4096 bytes\r\n");
-    uart_puts("Object Store payload capacity: 1048576 bytes\r\n");
-    uart_puts("Note: configured capacities, not live RAM usage.\r\n");
+    while (n > 0U)
+        uart_putc(digits[--n]);
 }
 
 static void uart_init(void)
@@ -149,12 +94,16 @@ static void uart_init(void)
 #define OBJECT_STORE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
 
+#define FILESYSTEM_CONTROL_STAGING \
+    ((uint8_t *)(uintptr_t)INFINFS_CONTROL_STAGING_ADDRESS)
+
 #define WASM_CONTROL_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_WASM_CONTROL_STAGING_ADDRESS)
 
 static uint64_t published_object_id[INFINOS_OBJECT_STORE_ID_WORDS];
 static int published_object_ready;
 static uint64_t published_lease_id;
+static uint64_t filesystem_lease_id;
 
 static void wait_monitor_ticks(uint64_t ticks)
 {
@@ -481,8 +430,12 @@ static uint32_t monitor_revoke(const uint64_t object_id[4])
 }
 
 static int monitor_authorize_object(
-    const infinos_object_id_t object_id, uint64_t duration_ticks)
+    const infinos_object_id_t object_id, uint64_t duration_ticks,
+    uint64_t *lease_id_out)
 {
+    if (lease_id_out == NULL) return 0;
+    *lease_id_out = 0U;
+
     microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
     microkit_mr_set(1, INFINOS_MONITOR_OP_AUTHORIZE);
 
@@ -509,8 +462,8 @@ static int monitor_authorize_object(
         return 0;
     }
 
-    published_lease_id = microkit_mr_get(1);
-    return published_lease_id != 0U;
+    *lease_id_out = microkit_mr_get(1);
+    return *lease_id_out != 0U;
 }
 
 static int monitor_authorize_published_object(uint64_t duration_ticks)
@@ -520,7 +473,8 @@ static int monitor_authorize_published_object(uint64_t duration_ticks)
         object_id[i] = (uint8_t)(
             published_object_id[i / 8U] >> ((i % 8U) * 8U));
     }
-    return monitor_authorize_object(object_id, duration_ticks);
+    return monitor_authorize_object(
+        object_id, duration_ticks, &published_lease_id);
 }
 
 static int object_store_expect_denied(
@@ -1787,16 +1741,692 @@ static void ramfb_fill_rect(uint32_t x, uint32_t y,
     }
 }
 
-static void ramfb_test_pattern(void)
+
+#define RAMFB_FONT_WIDTH  8U
+#define RAMFB_FONT_HEIGHT 8U
+
+#define FB_BG       0x00000000U
+#define FB_PANEL    0x001B2A40U
+#define FB_WHITE    0x00FFFFFFU
+#define FB_MUTED    0x00B0B0B0U
+#define FB_GREEN    0x0065DDA5U
+#define FB_CYAN     0x0058C8F0U
+
+static void ramfb_draw_char_large(uint32_t x, uint32_t y,
+                                  unsigned char ch,
+                                  uint32_t foreground,
+                                  uint32_t background)
 {
-    ramfb_fill_rect(0U, 0U, 1024U, 768U, 0x00101828U);
+    if (x + 16U > RAMFB_WIDTH || y + 16U > RAMFB_HEIGHT)
+        return;
 
-    ramfb_fill_rect(0U, 0U, 512U, 384U, 0x00FF0000U);
-    ramfb_fill_rect(512U, 0U, 512U, 384U, 0x0000FF00U);
-    ramfb_fill_rect(0U, 384U, 512U, 384U, 0x000000FFU);
-    ramfb_fill_rect(512U, 384U, 512U, 384U, 0x00FFFFFFU);
+    const uint8_t *glyph = infinos_console_font[ch];
 
+    ramfb_fill_rect(x, y, 16U, 16U, background);
+
+    volatile uint32_t *pixels =
+        (volatile uint32_t *)framebuffer_vaddr;
+
+    for (uint32_t row = 0U; row < 8U; row++) {
+        for (uint32_t col = 0U; col < 8U; col++) {
+            uint32_t color =
+                (glyph[row] & (uint8_t)(0x80U >> col))
+                ? foreground : background;
+
+            for (uint32_t dy = 0U; dy < 2U; dy++) {
+                for (uint32_t dx = 0U; dx < 2U; dx++) {
+                    pixels[(y + row * 2U + dy) *
+                           RAMFB_WIDTH + x + col * 2U + dx] = color;
+                }
+            }
+        }
+    }
+}
+
+static void console_prompt(void);
+
+static void ramfb_console_boot_screen(void)
+{
+    ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+    console_prompt();
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+
+/* Legacy VirtIO-MMIO keyboard transport. */
+#define VKBD_BASE_OFFSET       0xE00U
+#define VKBD_MAGIC             0x74726976U
+#define VKBD_DEVICE_ID         18U
+#define VKBD_QUEUE_SIZE        16U
+#define VKBD_USED_OFFSET       4096U
+#define VKBD_EVENT_OFFSET      4288U
+
+#define VKBD_STATUS_ACK        1U
+#define VKBD_STATUS_DRIVER     2U
+#define VKBD_STATUS_DRIVER_OK  4U
+#define VKBD_STATUS_FEATURES   8U
+
+#define VKBD_EVENT_KEY         1U
+
+struct virtio_kbd_desc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+};
+
+struct virtio_kbd_used_elem {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct virtio_kbd_event {
+    uint16_t type;
+    uint16_t code;
+    uint32_t value;
+};
+
+static uint16_t virtio_kbd_last_used;
+static uint32_t console_cursor_x = 16U;
+static uint32_t console_cursor_y = 16U;
+static char console_input[128];
+static size_t console_input_length;
+static char console_history[16][128];
+static size_t console_history_count;
+static size_t console_history_position;
+
+static int virtio_kbd_ready;
+
+#define CONSOLE_LEFT       16U
+#define CONSOLE_LINE       24U
+#define CONSOLE_CHAR       16U
+
+static void console_scroll(void)
+{
+    volatile uint32_t *pixels =
+        (volatile uint32_t *)framebuffer_vaddr;
+
+    for (uint32_t y = 0U; y < RAMFB_HEIGHT - CONSOLE_LINE; y++) {
+        for (uint32_t x = 0U; x < RAMFB_WIDTH; x++) {
+            pixels[y * RAMFB_WIDTH + x] =
+                pixels[(y + CONSOLE_LINE) * RAMFB_WIDTH + x];
+        }
+    }
+
+    ramfb_fill_rect(0U, RAMFB_HEIGHT - CONSOLE_LINE,
+                    RAMFB_WIDTH, CONSOLE_LINE, FB_BG);
+}
+
+static void console_newline(void)
+{
+    console_cursor_x = CONSOLE_LEFT;
+    console_cursor_y += CONSOLE_LINE;
+
+    if (console_cursor_y + CONSOLE_CHAR > RAMFB_HEIGHT) {
+        console_scroll();
+        console_cursor_y -= CONSOLE_LINE;
+    }
+}
+
+static void console_emit_char(unsigned char ch, uint32_t color)
+{
+    if (ch == '\n') {
+        console_newline();
+        return;
+    }
+
+    if (ch == '\r')
+        return;
+
+    if (console_cursor_x + CONSOLE_CHAR > RAMFB_WIDTH)
+        console_newline();
+
+    ramfb_draw_char_large(console_cursor_x, console_cursor_y,
+                          ch, color, FB_BG);
+    console_cursor_x += CONSOLE_CHAR;
+}
+
+static void console_write_color(const char *text, uint32_t color)
+{
+    while (*text != '\0')
+        console_emit_char((unsigned char)*text++, color);
+}
+
+static void console_write(const char *text)
+{
+    console_write_color(text, FB_WHITE);
+}
+
+static void console_prompt(void)
+{
+    console_write_color("infinos>", FB_GREEN);
+}
+
+
+static volatile uint32_t *virtio_kbd_reg(uint32_t offset)
+{
+    return (volatile uint32_t *)(virtio_keyboard_vaddr +
+                                 VKBD_BASE_OFFSET + offset);
+}
+
+static void virtio_kbd_barrier(void)
+{
+    __asm__ volatile("dmb osh" ::: "memory");
+}
+
+static void virtio_keyboard_init(void)
+{
+    volatile uint8_t *queue =
+        (volatile uint8_t *)virtio_keyboard_queue_vaddr;
+
+    volatile struct virtio_kbd_desc *desc =
+        (volatile struct virtio_kbd_desc *)queue;
+
+    volatile uint16_t *avail_flags =
+        (volatile uint16_t *)(queue + VKBD_QUEUE_SIZE * 16U);
+    volatile uint16_t *avail_idx = avail_flags + 1;
+    volatile uint16_t *avail_ring = avail_idx + 1;
+
+    volatile uint16_t *used_idx =
+        (volatile uint16_t *)(queue + VKBD_USED_OFFSET + 2U);
+
+    if (virtio_keyboard_vaddr == 0U ||
+        virtio_keyboard_queue_vaddr == 0U ||
+        virtio_keyboard_queue_paddr == 0U) {
+        uart_puts("INFINOS|VIRTIO_KBD: invalid mapping\r\n");
+        return;
+    }
+
+    if ((virtio_keyboard_queue_paddr & 0xFFFU) != 0U ||
+        (virtio_keyboard_queue_paddr >> 12) > 0xFFFFFFFFU) {
+        uart_puts("INFINOS|VIRTIO_KBD: invalid DMA address\r\n");
+        return;
+    }
+
+    uint32_t magic = *virtio_kbd_reg(0x000U);
+    uint32_t version = *virtio_kbd_reg(0x004U);
+    uint32_t device = *virtio_kbd_reg(0x008U);
+
+    uart_puts("INFINOS|VIRTIO_KBD: magic=");
+    uart_put_u64(magic);
+    uart_puts(" version=");
+    uart_put_u64(version);
+    uart_puts(" device=");
+    uart_put_u64(device);
+    uart_puts("\r\n");
+
+    if (magic != VKBD_MAGIC || version != 1U ||
+        device != VKBD_DEVICE_ID) {
+        uart_puts("INFINOS|VIRTIO_KBD: identification failed\r\n");
+        return;
+    }
+
+    *virtio_kbd_reg(0x070U) = 0U;
+    *virtio_kbd_reg(0x070U) = VKBD_STATUS_ACK;
+    *virtio_kbd_reg(0x070U) =
+        VKBD_STATUS_ACK | VKBD_STATUS_DRIVER;
+
+    *virtio_kbd_reg(0x020U) = 0U;
+    *virtio_kbd_reg(0x070U) =
+        VKBD_STATUS_ACK | VKBD_STATUS_DRIVER |
+        VKBD_STATUS_FEATURES;
+
+    if ((*virtio_kbd_reg(0x070U) & VKBD_STATUS_FEATURES) == 0U) {
+        uart_puts("INFINOS|VIRTIO_KBD: features rejected\r\n");
+        *virtio_kbd_reg(0x070U) |= 128U;
+        return;
+    }
+
+    *virtio_kbd_reg(0x030U) = 0U;
+    uint32_t queue_max = *virtio_kbd_reg(0x034U);
+
+    uart_puts("INFINOS|VIRTIO_KBD: queue max=");
+    uart_put_u64(queue_max);
+    uart_puts("\r\n");
+
+    if (queue_max < VKBD_QUEUE_SIZE) {
+        uart_puts("INFINOS|VIRTIO_KBD: queue too small\r\n");
+        *virtio_kbd_reg(0x070U) |= 128U;
+        return;
+    }
+
+    for (uint32_t i = 0U; i < 8192U; i++) {
+        queue[i] = 0U;
+    }
+
+    *virtio_kbd_reg(0x028U) = 4096U;
+    *virtio_kbd_reg(0x038U) = VKBD_QUEUE_SIZE;
+    *virtio_kbd_reg(0x03CU) = 4096U;
+
+    for (uint32_t i = 0U; i < VKBD_QUEUE_SIZE; i++) {
+        desc[i].addr = virtio_keyboard_queue_paddr +
+                       VKBD_EVENT_OFFSET + (uint64_t)i * 8U;
+        desc[i].len = sizeof(struct virtio_kbd_event);
+        desc[i].flags = 2U;
+        desc[i].next = 0U;
+        avail_ring[i] = (uint16_t)i;
+    }
+
+    *avail_flags = 0U;
+    *avail_idx = VKBD_QUEUE_SIZE;
+    *used_idx = 0U;
+    virtio_kbd_last_used = 0U;
+
+    virtio_kbd_barrier();
+
+    *virtio_kbd_reg(0x040U) =
+        (uint32_t)(virtio_keyboard_queue_paddr >> 12);
+
+    *virtio_kbd_reg(0x070U) =
+        VKBD_STATUS_ACK | VKBD_STATUS_DRIVER |
+        VKBD_STATUS_FEATURES | VKBD_STATUS_DRIVER_OK;
+
+    if ((*virtio_kbd_reg(0x070U) & VKBD_STATUS_DRIVER_OK) == 0U) {
+        uart_puts("INFINOS|VIRTIO_KBD: DRIVER_OK failed\r\n");
+        return;
+    }
+
+    virtio_kbd_ready = 1;
+    virtio_kbd_barrier();
+    *virtio_kbd_reg(0x050U) = 0U;
+
+    uart_puts("INFINOS|VIRTIO_KBD: initialized\r\n");
+}
+
+
+
+static void console_input_clear_display(void)
+{
+    while (console_input_length > 0U) {
+        console_input_length--;
+
+        if (console_cursor_x > CONSOLE_LEFT) {
+            console_cursor_x -= CONSOLE_CHAR;
+        } else if (console_cursor_y > 16U) {
+            console_cursor_y -= CONSOLE_LINE;
+            console_cursor_x = RAMFB_WIDTH - CONSOLE_CHAR;
+        }
+
+        ramfb_draw_char_large(console_cursor_x, console_cursor_y,
+                              ' ', FB_WHITE, FB_BG);
+    }
+
+    console_input[0] = 0;
+}
+
+static void console_history_add(void)
+{
+    if (console_input_length == 0U)
+        return;
+
+    if (console_history_count > 0U) {
+        size_t last = console_history_count - 1U;
+        size_t i = 0U;
+
+        while (i < sizeof(console_input) &&
+               console_history[last][i] == console_input[i] &&
+               console_input[i] != 0)
+            i++;
+
+        if (i == console_input_length &&
+            console_history[last][i] == 0) {
+            console_history_position = console_history_count;
+            return;
+        }
+    }
+
+    if (console_history_count == 16U) {
+        for (size_t i = 1U; i < 16U; i++) {
+            for (size_t j = 0U; j < sizeof(console_input); j++)
+                console_history[i - 1U][j] = console_history[i][j];
+        }
+        console_history_count--;
+    }
+
+    for (size_t i = 0U; i <= console_input_length; i++)
+        console_history[console_history_count][i] = console_input[i];
+
+    console_history_count++;
+    console_history_position = console_history_count;
+}
+
+static void console_history_load(size_t position)
+{
+    console_input_clear_display();
+
+    if (position >= console_history_count)
+        return;
+
+    size_t i = 0U;
+    while (i < sizeof(console_input) - 1U &&
+           console_history[position][i] != 0) {
+        console_input[i] = console_history[position][i];
+        i++;
+    }
+
+    console_input[i] = 0;
+    console_input_length = i;
+
+    for (size_t j = 0U; j < i; j++)
+        console_emit_char((unsigned char)console_input[j], FB_WHITE);
+}
+
+static int console_shift;
+static int console_caps;
+
+
+static void command_puts(int graphical, const char *text)
+{
+    if (graphical)
+        console_write(text);
+    else
+        uart_puts(text);
+}
+
+static void command_putc(int graphical, char c)
+{
+    if (graphical)
+        console_emit_char((unsigned char)c, FB_WHITE);
+    else
+        uart_putc(c);
+}
+
+static void command_put_u64(int graphical, uint64_t value)
+{
+    char digits[20];
+    size_t n = 0U;
+
+    do {
+        digits[n++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0U);
+
+    while (n > 0U)
+        command_putc(graphical, digits[--n]);
+}
+
+static int command_matches(const char *input, const char *name)
+{
+    size_t i = 0U;
+
+    while (input[i] != 0 && name[i] != 0) {
+        if (input[i] != name[i])
+            return 0;
+        i++;
+    }
+
+    return input[i] == 0 && name[i] == 0;
+}
+
+static void command_dispatch(const char *input, int graphical)
+{
+    if (command_matches(input, "help")) {
+        command_puts(graphical,
+            "Commands: help ps mem storage sysinfo version clear "
+            "uptime shutdown reboot exit\n");
+    } else if (command_matches(input, "ps")) {
+        command_puts(graphical,
+            "INFINOS PROTECTION DOMAINS\n"
+            "NAME             TYPE\n"
+            "control          CONTROL\n"
+            "worker           SERVICE\n"
+            "object_store     SERVICE\n"
+            "monitor          SECURITY\n"
+            "observer         SERVICE\n"
+            "wasm             RUNTIME\n");
+    } else if (command_matches(input, "mem")) {
+        command_puts(graphical,
+            "INFINOS MEMORY CONFIGURATION\n"
+            "WASM allocator pool: 16 MiB\n"
+            "WASM linear memory: 64 MiB\n"
+            "Object Store staging: 65536 bytes\n"
+            "WASM-Control staging: 65536 bytes\n"
+            "UART device mapping: 4096 bytes\n"
+            "Object Store payload capacity: 1048576 bytes\n"
+            "Note: configured capacities, not live RAM usage.\n");
+    } else if (command_matches(input, "storage")) {
+        microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+        microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_STATS);
+
+        microkit_msginfo response = microkit_ppcall(
+            INFINOS_OBJECT_STORE_CHANNEL,
+            microkit_msginfo_new(
+                INFINOS_OBJECT_STORE_MSG,
+                INFINOS_OBJECT_STORE_STATS_REQUEST_WORDS));
+
+        if (microkit_msginfo_get_label(response) != 0 ||
+            microkit_msginfo_get_count(response) !=
+                INFINOS_OBJECT_STORE_STATS_RESPONSE_WORDS ||
+            microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
+            command_puts(graphical,
+                "Storage statistics unavailable.\n");
+        } else {
+            command_puts(graphical,
+                "INFINOS OBJECT STORAGE (IN-MEMORY)\nObjects: ");
+            command_put_u64(graphical, microkit_mr_get(1));
+            command_putc(graphical, '/');
+            command_put_u64(graphical, microkit_mr_get(2));
+            command_puts(graphical, "\nPayload used: ");
+            command_put_u64(graphical, microkit_mr_get(3));
+            command_puts(graphical, " bytes\nPayload capacity: ");
+            command_put_u64(graphical, microkit_mr_get(4));
+            command_puts(graphical, " bytes\nFree object slots: ");
+            command_put_u64(graphical, microkit_mr_get(5));
+            command_puts(graphical, "\n");
+        }
+    } else if (command_matches(input, "sysinfo")) {
+        command_puts(graphical,
+            "INFINOS SYSTEM INFORMATION\n"
+            "System: InfinOS\n"
+            "Architecture: AArch64\n"
+            "Platform: QEMU virt\n"
+            "Framework: Microkit 2.4.0\n"
+            "Runtime: WebAssembly (WASM)\n"
+            "Protection domains: 6\n");
+    } else if (command_matches(input, "version")) {
+        command_puts(graphical,
+            "InfinOS development build\nArchitecture: AArch64\n");
+    } else if (command_matches(input, "clear")) {
+        if (graphical) {
+            ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+            console_cursor_x = 16U;
+            console_cursor_y = 16U;
+        } else {
+            uart_puts("\033[2J\033[H");
+        }
+    } else if (command_matches(input, "uptime")) {
+        command_puts(graphical,
+            "Uptime is not yet available from the system timer.\n");
+    } else if (command_matches(input, "shutdown") ||
+               command_matches(input, "exit")) {
+        command_puts(graphical, "INFINOS|SHUTDOWN_REQUEST\n");
+    } else if (command_matches(input, "reboot")) {
+        command_puts(graphical,
+            "Reboot is not supported by the current platform interface.\n");
+    } else if (input[0] != 0) {
+        command_puts(graphical, "Unknown command. Type help.\n");
+    }
+}
+
+static void console_key(uint16_t code, uint32_t value)
+{
+    static const char normal[59] = {
+        [2]='1',[3]='2',[4]='3',[5]='4',[6]='5',
+        [7]='6',[8]='7',[9]='8',[10]='9',[11]='0',
+        [12]='-',[13]='=',
+        [16]='q',[17]='w',[18]='e',[19]='r',[20]='t',
+        [21]='y',[22]='u',[23]='i',[24]='o',[25]='p',
+        [26]='[',[27]=']',
+        [30]='a',[31]='s',[32]='d',[33]='f',[34]='g',
+        [35]='h',[36]='j',[37]='k',[38]='l',
+        [39]=';',[40]='\'',[41]='`',
+        [43]='\\',
+        [44]='z',[45]='x',[46]='c',[47]='v',[48]='b',
+        [49]='n',[50]='m',[51]=',',[52]='.',
+        [53]='/',[57]=' '
+    };
+
+    static const char shifted[59] = {
+        [2]='!',[3]='@',[4]='#',[5]='$',[6]='%',
+        [7]='^',[8]='&',[9]='*',[10]='(',[11]=')',
+        [12]='_',[13]='+',
+        [16]='Q',[17]='W',[18]='E',[19]='R',[20]='T',
+        [21]='Y',[22]='U',[23]='I',[24]='O',[25]='P',
+        [26]='{',[27]='}',
+        [30]='A',[31]='S',[32]='D',[33]='F',[34]='G',
+        [35]='H',[36]='J',[37]='K',[38]='L',
+        [39]=':',[40]='"',[41]='~',
+        [43]='|',
+        [44]='Z',[45]='X',[46]='C',[47]='V',[48]='B',
+        [49]='N',[50]='M',[51]='<',[52]='>',
+        [53]='?',[57]=' '
+    };
+
+    if (code == 42U || code == 54U) {
+        console_shift = (value != 0U);
+        return;
+    }
+
+    if (value == 0U)
+        return;
+
+    /* Linux input-event codes: KEY_UP=103, KEY_DOWN=108. */
+    if (code == 103U) {
+        if (value == 1U && console_history_position > 0U) {
+            console_history_position--;
+            console_history_load(console_history_position);
+        }
+        return;
+    }
+
+    if (code == 108U) {
+        if (value == 1U &&
+            console_history_position < console_history_count) {
+            console_history_position++;
+            console_history_load(console_history_position);
+        }
+        return;
+    }
+
+    if (code == 58U) {
+        if (value == 1U)
+            console_caps = !console_caps;
+        return;
+    }
+
+    unsigned char ch = 0U;
+    if (code < sizeof(normal)) {
+        int is_letter =
+            normal[code] >= 'a' && normal[code] <= 'z';
+        int use_shift = is_letter
+            ? (console_shift ^ console_caps)
+            : console_shift;
+
+        ch = (unsigned char)(
+            use_shift ? shifted[code] : normal[code]
+        );
+    }
+
+    if (code == 14U) {
+        if (console_input_length > 0U) {
+            console_input_length--;
+            if (console_cursor_x > CONSOLE_LEFT) {
+                console_cursor_x -= CONSOLE_CHAR;
+            } else if (console_cursor_y > 16U) {
+                console_cursor_y -= CONSOLE_LINE;
+                console_cursor_x = RAMFB_WIDTH - CONSOLE_CHAR;
+            }
+            ramfb_draw_char_large(console_cursor_x, console_cursor_y,
+                                  ' ', FB_WHITE, FB_BG);
+            console_input[console_input_length] = 0;
+        }
+        return;
+    }
+
+    if (code == 28U) {
+        console_input[console_input_length] = 0;
+        console_history_add();
+        console_newline();
+
+        command_dispatch(console_input, 1);
+
+        console_input_length = 0U;
+        console_input[0] = 0;
+        console_prompt();
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+
+    if (ch == 0U || console_input_length >= sizeof(console_input) - 1U)
+        return;
+
+    console_input[console_input_length++] = (char)ch;
+    console_input[console_input_length] = 0;
+    console_emit_char(ch, FB_WHITE);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void virtio_keyboard_irq(void)
+{
+    uint32_t status = *virtio_kbd_reg(0x060U);
+
+    if (status != 0U) {
+        *virtio_kbd_reg(0x064U) = status;
+    }
+
+    if (virtio_kbd_ready != 0 && (status & 1U) != 0U) {
+        volatile uint8_t *queue =
+            (volatile uint8_t *)virtio_keyboard_queue_vaddr;
+
+        volatile uint16_t *used_idx =
+            (volatile uint16_t *)(queue + VKBD_USED_OFFSET + 2U);
+
+        volatile struct virtio_kbd_used_elem *used =
+            (volatile struct virtio_kbd_used_elem *)
+            (queue + VKBD_USED_OFFSET + 4U);
+
+        volatile uint16_t *avail_idx =
+            (volatile uint16_t *)(queue + VKBD_QUEUE_SIZE * 16U + 2U);
+
+        volatile uint16_t *avail_ring =
+            (volatile uint16_t *)(queue + VKBD_QUEUE_SIZE * 16U + 4U);
+
+        int repost = 0;
+        virtio_kbd_barrier();
+
+        while (virtio_kbd_last_used != *used_idx) {
+            uint16_t slot =
+                (uint16_t)(virtio_kbd_last_used % VKBD_QUEUE_SIZE);
+            uint32_t id = used[slot].id;
+
+            if (id < VKBD_QUEUE_SIZE) {
+                volatile struct virtio_kbd_event *event =
+                    (volatile struct virtio_kbd_event *)
+                    (queue + VKBD_EVENT_OFFSET + id * 8U);
+
+                if (event->type == VKBD_EVENT_KEY &&
+                    (event->value == 1U || event->value == 2U)) {
+                    console_key(event->code, event->value);
+                    uart_puts("INFINOS|KEY: code=");
+                    uart_put_u64(event->code);
+                    uart_puts("\r\n");
+                }
+
+                uint16_t next = *avail_idx;
+                avail_ring[next % VKBD_QUEUE_SIZE] = (uint16_t)id;
+                *avail_idx = (uint16_t)(next + 1U);
+                repost = 1;
+            }
+
+            virtio_kbd_last_used++;
+        }
+
+        if (repost) {
+            virtio_kbd_barrier();
+            *virtio_kbd_reg(0x050U) = 0U;
+        }
+    }
+
+    microkit_irq_ack(5U);
 }
 
 static int fwcfg_ramfb_configure(uint16_t selector)
@@ -1875,8 +2505,8 @@ static void fwcfg_ramfb_directory_probe(void)
 
             if (fwcfg_ramfb_configure(selector)) {
                 uart_puts("  [OK] RAMFB configured: 1024x768\r\n");
-                ramfb_test_pattern();
-                uart_puts("  [OK] RAMFB test pattern drawn\r\n");
+                ramfb_console_boot_screen();
+                uart_puts("  [OK] RAMFB graphical console drawn\r\n");
             } else {
                 uart_puts("  [FAIL] RAMFB configuration\r\n");
             }
@@ -1885,6 +2515,155 @@ static void fwcfg_ramfb_directory_probe(void)
     }
 
     uart_puts("  [FAIL] RAMFB entry not found\r\n");
+}
+
+
+static int infinfs_path_request(uint32_t operation, const char *path)
+{
+    size_t length = 0U;
+    while (path[length] != '\0') {
+        length++;
+    }
+
+    if (length == 0U || length >= INFINFS_PATH_MAX) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, operation);
+    microkit_mr_set(2, length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    return microkit_msginfo_get_label(response) == 0 &&
+           microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+           microkit_mr_get(0) == INFINFS_STATUS_OK;
+}
+
+static int test_infinfs(void)
+{
+    static const char path[] = "/infinfs-test";
+    static const uint8_t payload[] = "InfinFS authorized read";
+    const size_t path_length = sizeof(path) - 1U;
+    const size_t payload_size = sizeof(payload) - 1U;
+
+    microkit_dbg_puts("INFINOS|INFINFS_TEST: starting\n");
+
+    /* Create the filesystem node. */
+    if (!infinfs_path_request(INFINFS_OP_CREATE, path)) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: create\n");
+        return 0;
+    }
+
+    /* WRITE uses path bytes followed immediately by file bytes. */
+    for (size_t i = 0; i < path_length; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    for (size_t i = 0; i < payload_size; i++) {
+        FILESYSTEM_CONTROL_STAGING[path_length + i] = payload[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_WRITE);
+    microkit_mr_set(2, path_length);
+    microkit_mr_set(3, payload_size);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_WRITE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: write\n");
+        return 0;
+    }
+
+    /* LOOKUP retrieves the Object Store object ID in six response words. */
+    for (size_t i = 0; i < path_length; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_length);
+
+    response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(1) != payload_size) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: lookup response\n");
+        return 0;
+    }
+
+    uint64_t object_words[INFINFS_OBJECT_ID_WORDS];
+    uint8_t object_id[32];
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++) {
+        object_words[i] = microkit_mr_get((seL4_Uint8)(i + 2U));
+
+        for (size_t byte = 0; byte < 8U; byte++) {
+            object_id[i * 8U + byte] =
+                (uint8_t)(object_words[i] >> (byte * 8U));
+        }
+    }
+
+    /* Obtain a Monitor lease for this exact filesystem object. */
+    if (!monitor_authorize_object(
+            object_id, INFINOS_MONITOR_MAX_LEASE_TICKS,
+            &filesystem_lease_id)) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: authorize\n");
+        return 0;
+    }
+
+    /* READ requires a NUL-terminated path in shared staging. */
+    for (size_t i = 0; i < path_length; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+    FILESYSTEM_CONTROL_STAGING[path_length] = '\0';
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_READ);
+    microkit_mr_set(2, filesystem_lease_id);
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_words[i]);
+    }
+
+    response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(1) != payload_size) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: authorized read\n");
+        return 0;
+    }
+
+    for (size_t i = 0; i < payload_size; i++) {
+        if (FILESYSTEM_CONTROL_STAGING[i] != payload[i]) {
+            microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: data mismatch\n");
+            return 0;
+        }
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|INFINFS_TEST: PASS: create/write/lookup/authorize/read\n");
+    return 1;
 }
 
 void init(void)
@@ -1942,6 +2721,11 @@ void init(void)
         return;
     }
 
+    if (!test_infinfs()) {
+        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL\n");
+        return;
+    }
+
     microkit_dbg_puts("INFINOS|CONTROL: entering task queue test\n");
     if (!test_task_queue_ipc()) {
         microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL\n");
@@ -1993,10 +2777,16 @@ void init(void)
     }
     uart_puts("--- End FW_CFG diagnostic ---\r\n");
     uart_puts("infinos> ");
+    virtio_keyboard_init();
 }
 
 void notified(microkit_channel ch)
 {
+    if (ch == 5U) {
+        virtio_keyboard_irq();
+        return;
+    }
+
     if (ch != 4U) {
         microkit_dbg_puts("INFINOS|CONTROL: unexpected notification\n");
         return;
@@ -2008,38 +2798,7 @@ void notified(microkit_channel ch)
         if (c == '\r' || c == '\n') {
             uart_puts("\r\n");
             uart_input[uart_input_length] = '\0';
-            if (uart_command_is("help")) {
-                uart_puts("Commands: help, ps, sysinfo, mem, storage, version, shutdown, exit\r\n");
-            } else if (uart_command_is("ps")) {
-                uart_puts("INFINOS|PROTECTION DOMAINS\r\n");
-                uart_puts("NAME             TYPE\r\n");
-                uart_puts("control          CONTROL\r\n");
-                uart_puts("worker           SERVICE\r\n");
-                uart_puts("object_store     SERVICE\r\n");
-                uart_puts("monitor          SECURITY\r\n");
-                uart_puts("observer         SERVICE\r\n");
-                uart_puts("wasm             RUNTIME\r\n");
-            } else if (uart_command_is("mem")) {
-                uart_memory_command();
-            } else if (uart_command_is("storage")) {
-                uart_storage_command();
-            } else if (uart_command_is("sysinfo")) {
-                uart_puts("INFINOS SYSTEM INFORMATION\r\n");
-                uart_puts("System: InfinOS\r\n");
-                uart_puts("Architecture: AArch64\r\n");
-                uart_puts("Platform: QEMU virt\r\n");
-                uart_puts("Framework: Microkit 2.4.0\r\n");
-                uart_puts("Runtime: WebAssembly (WASM)\r\n");
-                uart_puts("Protection domains: 6\r\n");
-            } else if (uart_command_is("version")) {
-                uart_puts("InfinOS development build\r\n");
-                uart_puts("Architecture: AArch64\r\n");
-            } else if (uart_command_is("shutdown") ||
-                       uart_command_is("exit")) {
-                uart_puts("INFINOS|SHUTDOWN_REQUEST\r\n");
-            } else if (uart_input_length != 0U) {
-                uart_puts("Unknown command. Type help.\r\n");
-            }
+            command_dispatch(uart_input, 0);
             uart_input_length = 0U;
             uart_puts("infinos> ");
         } else if (c == 8 || c == 127) {
