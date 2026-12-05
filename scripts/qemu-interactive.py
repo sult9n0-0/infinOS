@@ -44,6 +44,9 @@ try:
         "-cpu", "cortex-a53",
         "-device", "ramfb",
         "-device", "virtio-keyboard-device",
+        "-drive",
+        "if=none,file=disk/infinos-data.qcow2,format=qcow2,id=infinos_disk",
+        "-device", "virtio-blk-device,drive=infinos_disk",
         "-m", "2G",
         "-display", "gtk",
         "-chardev",
@@ -100,8 +103,10 @@ try:
                 recent = combined[-len(SHUTDOWN_TOKEN):]
 
             elif source == "monitor":
-                if not monitor.recv(4096):
+                data = monitor.recv(65536)
+                if not data:
                     break
+                os.write(sys.stdout.fileno(), data)
 
             elif source == "stdin":
                 data = os.read(stdin_fd, 1024)
@@ -111,6 +116,8 @@ try:
 
                 if b"\x03" in data or b"\x04" in data:
                     monitor.sendall(b"quit\n")
+                elif data.strip() == b"qtree":
+                    monitor.sendall(b"info qtree\n")
                 else:
                     serial.sendall(data)
 

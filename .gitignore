@@ -28,3 +28,9 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.log
+
+# Local QEMU disk images and development backups
+disk/*.qcow2
+*.bak
+*.before-*
+*.pre-*

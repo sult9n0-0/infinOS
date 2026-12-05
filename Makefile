@@ -70,6 +70,15 @@ $(BUILD_DIR)/sha256.o: components/object_store/sha256.c interfaces/sha256.h | $(
 $(BUILD_DIR)/object_store.elf: $(BUILD_DIR)/object_store_server.o $(BUILD_DIR)/object_store_core.o $(BUILD_DIR)/sha256.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
+$(BUILD_DIR)/storage_server.o: components/storage/server.c components/storage/virtio_blk.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/storage $< -o $@
+
+$(BUILD_DIR)/virtio_blk.o: components/storage/virtio_blk.c components/storage/virtio_blk.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/storage $< -o $@
+
+$(BUILD_DIR)/storage.elf: $(BUILD_DIR)/storage_server.o $(BUILD_DIR)/virtio_blk.o
+	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
+
 $(BUILD_DIR)/filesystem_server.o: components/filesystem/server.c components/filesystem/filesystem.h interfaces/filesystem_protocol.h interfaces/object_store_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
@@ -107,7 +116,7 @@ $(BUILD_DIR)/wasm.elf: $(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE)
 		$(BUILD_DIR)/wasm.o $(WAMR_ARCHIVE) \
 		-lmicrokit -lc -lm $(LIBGCC) -o $@
 
-$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/object_store.elf $(BUILD_DIR)/filesystem.elf $(BUILD_DIR)/monitor.elf system/infinos.system
+$(BUILD_DIR)/loader.img: $(BUILD_DIR)/wasm.elf $(BUILD_DIR)/control.elf $(BUILD_DIR)/worker.elf $(BUILD_DIR)/object_store.elf $(BUILD_DIR)/filesystem.elf $(BUILD_DIR)/storage.elf $(BUILD_DIR)/monitor.elf system/infinos.system
 	$(MICROKIT_SDK)/bin/microkit system/infinos.system \
 		--search-path $(BUILD_DIR) \
 		--board $(MICROKIT_BOARD) \

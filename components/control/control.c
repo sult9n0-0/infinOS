@@ -2546,6 +2546,33 @@ static int infinfs_path_request(uint32_t operation, const char *path)
            microkit_mr_get(0) == INFINFS_STATUS_OK;
 }
 
+static int test_infinfs_storage(void)
+{
+    microkit_dbg_puts(
+        "INFINOS|STORAGE_TEST: requesting sector read through filesystem\n");
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_INIT);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(
+            INFINFS_MSG,
+            INFINFS_INIT_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|STORAGE_TEST: FAIL: filesystem request rejected\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|STORAGE_TEST: PASS: sector read through filesystem IPC\n");
+    return 1;
+}
+
 static int test_infinfs(void)
 {
     static const char path[] = "/infinfs-test";
@@ -2718,6 +2745,11 @@ void init(void)
     } else {
         microkit_dbg_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
+        return;
+    }
+
+    if (!test_infinfs_storage()) {
+        microkit_dbg_puts("INFINOS|STORAGE_TEST: FAIL\n");
         return;
     }
 

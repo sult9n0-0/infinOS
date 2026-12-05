@@ -11,6 +11,8 @@
     <memory_region name="filesystem_control_staging" size="0x10000"/>
     <!-- InfinFS <-> Object Store transfer buffer. -->
     <memory_region name="filesystem_object_store_staging" size="0x10000"/>
+    <!-- InfinFS <-> Storage sector transfer buffer. -->
+    <memory_region name="filesystem_storage_staging" size="0x1000"/>
     <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
     <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
     <memory_region name="framebuffer" size="0x400000" page_size="0x200000"/>
@@ -24,6 +26,9 @@
     <!-- Contiguous DMA memory for the legacy VirtIO event queue. -->
     <memory_region name="virtio_keyboard_queue" size="0x200000"
                    page_size="0x200000"/>
+    <!-- Dedicated contiguous DMA memory for VirtIO block requests. -->
+    <memory_region name="virtio_blk_queue" size="0x200000"
+                   page_size="0x200000"/>
     <domains>
         <domain name="monitor" id="0"/>
         <domain name="control" id="1"/>
@@ -32,6 +37,7 @@
         <domain name="wasm" id="4"/>
         <domain name="object_store" id="5"/>
         <domain name="infinfs" id="6"/>
+        <domain name="storage" id="7"/>
         <domain_schedule>
             <schedule_entry domain="worker" duration="8000 us"/>
             <schedule_entry domain="object_store" duration="4000 us"/>
@@ -40,6 +46,7 @@
             <schedule_entry domain="monitor" duration="4000 us"/>
             <schedule_entry domain="observer" duration="4000 us"/>
             <schedule_entry domain="wasm" duration="8000 us"/>
+            <schedule_entry domain="storage" duration="4000 us"/>
             <schedule_end_marker/>
         </domain_schedule>
     </domains>
@@ -81,6 +88,7 @@
         <program_image path="filesystem.elf"/>
         <map mr="filesystem_control_staging" vaddr="0x11000000" perms="rw"/>
         <map mr="filesystem_object_store_staging" vaddr="0x12000000" perms="rw"/>
+        <map mr="filesystem_storage_staging" vaddr="0x13000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="wasm" domain="wasm" priority="90" stack_size="0x10000">
@@ -125,5 +133,22 @@
         <end pd="infinfs" id="1" pp="true"/>
         <end pd="object_store" id="2"/>
     </channel>
+    <channel>
+        <end pd="infinfs" id="2" pp="true"/>
+        <end pd="storage" id="0"/>
+    </channel>
 
+
+    <protection_domain name="storage" domain="storage" priority="102">
+        <program_image path="storage.elf"/>
+        <map mr="virtio_keyboard" vaddr="0xF000000"
+             perms="rw" cached="false"
+             setvar_vaddr="storage_mmio_vaddr"/>
+        <map mr="virtio_blk_queue" vaddr="0x11000000"
+             perms="rw"
+             setvar_vaddr="virtio_blk_queue_vaddr"/>
+        <map mr="filesystem_storage_staging" vaddr="0x13000000" perms="rw"/>
+        <setvar symbol="virtio_blk_queue_paddr"
+                region_paddr="virtio_blk_queue"/>
+    </protection_domain>
 </system>

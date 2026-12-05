@@ -5,12 +5,67 @@
 #include "filesystem.h"
 #include "filesystem_protocol.h"
 #include "object_store_protocol.h"
+#include "storage_protocol.h"
 
 #define FS_CONTROL_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_CONTROL_STAGING_ADDRESS)
 
 #define FS_OBJECT_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_OBJECT_STORE_STAGING_ADDRESS)
+
+#define FS_STORAGE_STAGING \
+    ((uint8_t *)(uintptr_t)INFINOS_STORAGE_STAGING_ADDRESS)
+
+
+static int storage_read_sector(uint64_t sector)
+{
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_READ_SECTOR);
+    microkit_mr_set(2, sector);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_STORAGE_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK ||
+        microkit_mr_get(1) != INFINOS_STORAGE_SECTOR_SIZE) {
+        return 0;
+    }
+
+    return 1;
+}
+
+static int storage_smoke_test(void)
+{
+    const uint64_t test_sector = 524287U;
+
+    microkit_dbg_puts(
+        "INFINOS|STORAGE_TEST: checking persisted sector\n");
+
+    if (!storage_read_sector(test_sector)) {
+        microkit_dbg_puts(
+            "INFINOS|STORAGE_TEST: FAIL: persisted sector read\n");
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < INFINOS_STORAGE_SECTOR_SIZE; i++) {
+        uint8_t expected = (uint8_t)(i * 37U + 0x5AU);
+        if (FS_STORAGE_STAGING[i] != expected) {
+            microkit_dbg_puts(
+                "INFINOS|STORAGE_TEST: FAIL: persistence mismatch\n");
+            return 0;
+        }
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|STORAGE_TEST: PASS: data survived reboot\n");
+    return 1;
+}
 
 static void id_to_words(
     const uint8_t id[INFINFS_OBJECT_ID_SIZE], uint64_t words[4])
@@ -298,6 +353,9 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
     if (operation == INFINFS_OP_INIT) {
         if (count != INFINFS_INIT_REQUEST_WORDS) {
             return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+        if (!storage_smoke_test()) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
         }
         return respond(INFINFS_STATUS_OK, 0U);
     }
