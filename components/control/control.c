@@ -10,6 +10,142 @@
 #include "wasm_control_protocol.h"
 #include "monitor_protocol.h"
 
+uintptr_t uart_regs;
+
+/* Microkit-provided framebuffer and FW_CFG addresses. */
+uintptr_t framebuffer_vaddr;
+uintptr_t framebuffer_paddr;
+uintptr_t fwcfg_dma_vaddr;
+uintptr_t fwcfg_dma_paddr;
+uintptr_t fwcfg_regs;
+#define UART_DR   0x000
+#define UART_FR   0x018
+#define UART_IBRD 0x024
+#define UART_FBRD 0x028
+#define UART_LCRH 0x02C
+#define UART_CR   0x030
+#define UART_IMSC 0x038
+#define UART_ICR  0x044
+#define UART_FR_RXFE (1U << 4)
+#define UART_INT_RX  (1U << 4)
+#define UART_INPUT_SIZE 128U
+static char uart_input[UART_INPUT_SIZE];
+static size_t uart_input_length;
+
+#define UART_IFLS 0x034
+#define UART_FR_TXFF (1U << 5)
+#define UART_INT_RT (1U << 6)
+
+static volatile uint32_t *uart_reg(uint32_t offset)
+{
+    return (volatile uint32_t *)(uart_regs + offset);
+}
+
+static void uart_putc(char c)
+{
+    while ((*uart_reg(UART_FR) & UART_FR_TXFF) != 0U) {
+    }
+    *uart_reg(UART_DR) = (uint32_t)c;
+}
+
+static void uart_puts(const char *s)
+{
+    while (*s != '\0') {
+        if (*s == '\n') {
+            uart_putc('\r');
+        }
+        uart_putc(*s++);
+    }
+}
+
+static int uart_command_is(const char *command)
+{
+    size_t i = 0U;
+
+    while (command[i] != '\0') {
+        if (i >= uart_input_length ||
+            uart_input[i] != command[i]) {
+            return 0;
+        }
+        i++;
+    }
+
+    return i == uart_input_length;
+}
+
+static void uart_put_u64(uint64_t value)
+{
+    char digits[20];
+    size_t length = 0U;
+
+    do {
+        digits[length++] = (char)('0' + (value % 10U));
+        value /= 10U;
+    } while (value != 0U);
+
+    while (length > 0U) {
+        uart_putc(digits[--length]);
+    }
+}
+
+static void uart_storage_command(void)
+{
+    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_STATS);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_STATS_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_OBJECT_STORE_STATS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
+        uart_puts("Storage statistics unavailable.\r\n");
+        return;
+    }
+
+    uart_puts("INFINOS OBJECT STORAGE (IN-MEMORY)\r\n");
+    uart_puts("Objects: ");
+    uart_put_u64(microkit_mr_get(1));
+    uart_putc('/');
+    uart_put_u64(microkit_mr_get(2));
+    uart_puts("\r\nPayload used: ");
+    uart_put_u64(microkit_mr_get(3));
+    uart_puts(" bytes\r\nPayload capacity: ");
+    uart_put_u64(microkit_mr_get(4));
+    uart_puts(" bytes\r\nFree object slots: ");
+    uart_put_u64(microkit_mr_get(5));
+    uart_puts("\r\n");
+}
+
+static void uart_memory_command(void)
+{
+    uart_puts("INFINOS MEMORY CONFIGURATION\r\n");
+    uart_puts("WASM allocator pool: 16 MiB\r\n");
+    uart_puts("WASM linear memory: 64 MiB\r\n");
+    uart_puts("Object Store staging: 65536 bytes\r\n");
+    uart_puts("WASM-Control staging: 65536 bytes\r\n");
+    uart_puts("UART device mapping: 4096 bytes\r\n");
+    uart_puts("Object Store payload capacity: 1048576 bytes\r\n");
+    uart_puts("Note: configured capacities, not live RAM usage.\r\n");
+}
+
+static void uart_init(void)
+{
+    *uart_reg(UART_CR) = 0;
+    *uart_reg(UART_IMSC) = 0;
+    *uart_reg(UART_ICR) = 0x7FF;
+    *uart_reg(UART_IBRD) = 13;
+    *uart_reg(UART_FBRD) = 1;
+    *uart_reg(UART_LCRH) = 0x70;
+    *uart_reg(UART_IFLS) = 0;
+    *uart_reg(UART_IMSC) = UART_INT_RX | UART_INT_RT;
+    *uart_reg(UART_CR) = 0x301;
+}
+
 #define OBJECT_STORE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
 
@@ -1470,6 +1606,287 @@ static int test_task_dag_ipc(void)
     return 1;
 }
 
+
+static int fwcfg_read_item(uint16_t selector, uint8_t *buffer,
+                           size_t length)
+{
+    volatile uint16_t *selector_reg =
+        (volatile uint16_t *)(fwcfg_regs + 8U);
+    volatile uint8_t *data_reg =
+        (volatile uint8_t *)fwcfg_regs;
+
+    uint16_t be_selector =
+        (uint16_t)((selector << 8) | (selector >> 8));
+
+    *selector_reg = be_selector;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    for (size_t i = 0; i < length; i++) {
+        buffer[i] = data_reg[0];
+    }
+
+    return 1;
+}
+
+static int fwcfg_probe(void)
+{
+    uint8_t signature[4];
+    uint8_t features[4];
+
+    fwcfg_read_item(0x0000U, signature, sizeof(signature));
+
+    if (signature[0] == 'Q' &&
+        signature[1] == 'E' &&
+        signature[2] == 'M' &&
+        signature[3] == 'U') {
+        uart_puts("  [OK] FW_CFG signature: QEMU\r\n");
+    } else {
+        uart_puts("  [FAIL] FW_CFG signature\r\n");
+        return 0;
+    }
+
+    fwcfg_read_item(0x0001U, features, sizeof(features));
+
+    if ((features[0] & 0x02U) != 0U) {
+        uart_puts("  [OK] FW_CFG DMA available\r\n");
+        return 1;
+    }
+    uart_puts("  [FAIL] FW_CFG DMA unavailable\r\n");
+    return 0;
+}
+
+
+#define FWCFG_DMA_BUFFER_OFFSET 0x100U
+#define FWCFG_DMA_BUFFER_SIZE   0xF00U
+#define FWCFG_FILE_DIR          0x0019U
+#define FWCFG_DMA_SELECT        0x08U
+#define FWCFG_DMA_READ          0x02U
+#define FWCFG_DMA_WRITE         0x10U
+
+static void fwcfg_store_be32(volatile uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8);
+    p[3] = (uint8_t)value;
+}
+
+static void fwcfg_store_be64(volatile uint8_t *p, uint64_t value)
+{
+    fwcfg_store_be32(p, (uint32_t)(value >> 32));
+    fwcfg_store_be32(p + 4, (uint32_t)value);
+}
+
+static uint32_t fwcfg_load_be32(const volatile uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) |
+           (uint32_t)p[3];
+}
+
+static int fwcfg_dma_transfer(uint16_t selector, uint32_t operation,
+                              size_t length)
+{
+    volatile uint8_t *descriptor =
+        (volatile uint8_t *)fwcfg_dma_vaddr;
+    if (fwcfg_dma_vaddr == 0U || fwcfg_dma_paddr == 0U ||
+        fwcfg_regs == 0U || length == 0U ||
+        length > FWCFG_DMA_BUFFER_SIZE) {
+        return 0;
+    }
+
+    uint32_t control =
+        ((uint32_t)selector << 16) |
+        FWCFG_DMA_SELECT |
+        operation;
+
+    fwcfg_store_be32(descriptor, control);
+    fwcfg_store_be32(descriptor + 4, (uint32_t)length);
+    fwcfg_store_be64(descriptor + 8,
+                     (uint64_t)(fwcfg_dma_paddr +
+                                FWCFG_DMA_BUFFER_OFFSET));
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /*
+     * FW_CFG DMA address register is big-endian.
+     * Write the high half first and the low half last;
+     * writing the low half triggers the operation.
+     */
+    volatile uint32_t *dma_address =
+        (volatile uint32_t *)(fwcfg_regs + 16U);
+
+    dma_address[0] = __builtin_bswap32(
+        (uint32_t)((uint64_t)fwcfg_dma_paddr >> 32));
+    __asm__ volatile("dsb sy" ::: "memory");
+    dma_address[1] =
+        __builtin_bswap32((uint32_t)fwcfg_dma_paddr);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    for (uint32_t i = 0U; i < 1000000U; i++) {
+        uint32_t result = fwcfg_load_be32(descriptor);
+
+        if (result == 0U) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            return 1;
+        }
+
+        if ((result & 0x01U) != 0U) {
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
+static int fwcfg_name_is(const volatile uint8_t *name,
+                         const char *expected)
+{
+    size_t i = 0U;
+
+    while (expected[i] != '\0') {
+        if (name[i] != (uint8_t)expected[i]) {
+            return 0;
+        }
+        i++;
+    }
+
+    return name[i] == 0U;
+}
+
+
+
+#define RAMFB_WIDTH  1024U
+#define RAMFB_HEIGHT 768U
+
+static void ramfb_fill_rect(uint32_t x, uint32_t y,
+                            uint32_t width, uint32_t height,
+                            uint32_t color)
+{
+    volatile uint32_t *pixels =
+        (volatile uint32_t *)framebuffer_vaddr;
+
+    if (x >= RAMFB_WIDTH || y >= RAMFB_HEIGHT) {
+        return;
+    }
+
+    if (width > RAMFB_WIDTH - x) {
+        width = RAMFB_WIDTH - x;
+    }
+
+    if (height > RAMFB_HEIGHT - y) {
+        height = RAMFB_HEIGHT - y;
+    }
+
+    for (uint32_t row = y; row < y + height; row++) {
+        for (uint32_t col = x; col < x + width; col++) {
+            pixels[row * RAMFB_WIDTH + col] = color;
+        }
+    }
+}
+
+static void ramfb_test_pattern(void)
+{
+    ramfb_fill_rect(0U, 0U, 1024U, 768U, 0x00101828U);
+
+    ramfb_fill_rect(0U, 0U, 512U, 384U, 0x00FF0000U);
+    ramfb_fill_rect(512U, 0U, 512U, 384U, 0x0000FF00U);
+    ramfb_fill_rect(0U, 384U, 512U, 384U, 0x000000FFU);
+    ramfb_fill_rect(512U, 384U, 512U, 384U, 0x00FFFFFFU);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int fwcfg_ramfb_configure(uint16_t selector)
+{
+    volatile uint8_t *config =
+        (volatile uint8_t *)(fwcfg_dma_vaddr +
+                             FWCFG_DMA_BUFFER_OFFSET);
+
+    const uint32_t width = 1024U;
+    const uint32_t height = 768U;
+    const uint32_t stride = width * 4U;
+    const uint32_t fourcc = 0x34325258U; /* XRGB8888 */
+
+    if (framebuffer_vaddr == 0U ||
+        framebuffer_paddr == 0U) {
+        return 0;
+    }
+
+    if ((uint64_t)stride * height > 0x400000U) {
+        return 0;
+    }
+
+    fwcfg_store_be64(config, (uint64_t)framebuffer_paddr);
+    fwcfg_store_be32(config + 8U, fourcc);
+    fwcfg_store_be32(config + 12U, 0U);
+    fwcfg_store_be32(config + 16U, width);
+    fwcfg_store_be32(config + 20U, height);
+    fwcfg_store_be32(config + 24U, stride);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    return fwcfg_dma_transfer(
+        selector, FWCFG_DMA_WRITE, 28U);
+}
+
+static void fwcfg_ramfb_directory_probe(void)
+{
+    volatile uint8_t *buffer =
+        (volatile uint8_t *)(fwcfg_dma_vaddr +
+                             FWCFG_DMA_BUFFER_OFFSET);
+
+    uart_puts("  FW_CFG: reading file directory...\r\n");
+
+    if (!fwcfg_dma_transfer(FWCFG_FILE_DIR, FWCFG_DMA_READ, 4U)) {
+        uart_puts("  [FAIL] FW_CFG DMA directory count\r\n");
+        return;
+    }
+
+    uint32_t count = fwcfg_load_be32(buffer);
+
+    if (count > ((FWCFG_DMA_BUFFER_SIZE - 4U) / 64U)) {
+        uart_puts("  [FAIL] FW_CFG directory too large\r\n");
+        return;
+    }
+
+    size_t directory_size = 4U + ((size_t)count * 64U);
+
+    if (!fwcfg_dma_transfer(FWCFG_FILE_DIR, FWCFG_DMA_READ,
+                            directory_size)) {
+        uart_puts("  [FAIL] FW_CFG DMA directory read\r\n");
+        return;
+    }
+
+    uart_puts("  [OK] FW_CFG file directory read\r\n");
+
+    for (uint32_t i = 0U; i < count; i++) {
+        volatile uint8_t *entry = buffer + 4U + ((size_t)i * 64U);
+        volatile uint8_t *name = entry + 8U;
+
+        if (fwcfg_name_is(name, "etc/ramfb")) {
+            uint16_t selector =
+                (uint16_t)(((uint16_t)entry[4] << 8) |
+                           (uint16_t)entry[5]);
+
+            uart_puts("  [OK] RAMFB entry found\r\n");
+
+            if (fwcfg_ramfb_configure(selector)) {
+                uart_puts("  [OK] RAMFB configured: 1024x768\r\n");
+                ramfb_test_pattern();
+                uart_puts("  [OK] RAMFB test pattern drawn\r\n");
+            } else {
+                uart_puts("  [FAIL] RAMFB configuration\r\n");
+            }
+            return;
+        }
+    }
+
+    uart_puts("  [FAIL] RAMFB entry not found\r\n");
+}
+
 void init(void)
 {
     microkit_dbg_puts("INFINOS|CONTROL: started\n");
@@ -1543,9 +1960,100 @@ void init(void)
         return;
     }
 
+    uart_init();
+
+    uart_puts("\033[2J\033[H");
+    uart_puts("\r\n");
+    uart_puts("  ========================================\r\n");
+    uart_puts("  |                                      |\r\n");
+    uart_puts("  |             I N F I N O S            |\r\n");
+    uart_puts("  |       A Secure Modular Operating OS  |\r\n");
+    uart_puts("  |                                      |\r\n");
+    uart_puts("  ========================================\r\n");
+    uart_puts("\r\n");
+    uart_puts("  INFINOS       AArch64\r\n");
+    uart_puts("  PLATFORM      QEMU virt\r\n");
+    uart_puts("  FRAMEWORK     Microkit 2.4.0\r\n");
+    uart_puts("\r\n");
+
+    uart_puts("\r\n");
+    uart_puts("  [OK] Control IPC tests\r\n");
+    uart_puts("  [OK] Object Store round-trip\r\n");
+    uart_puts("  [OK] Task Queue tests\r\n");
+    uart_puts("  [OK] Task DAG tests\r\n");
+    uart_puts("\r\n");
+    uart_puts("  INFINOS|UART: ready\r\n");
+    uart_puts("\r\n");
+    uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
+    uart_puts("\r\ninfinos> ");
+
+    uart_puts("\r\n--- FW_CFG diagnostic ---\r\n");
+    if (fwcfg_probe()) {
+        fwcfg_ramfb_directory_probe();
+    }
+    uart_puts("--- End FW_CFG diagnostic ---\r\n");
+    uart_puts("infinos> ");
 }
 
-void notified(microkit_channel ch __attribute__((unused)))
+void notified(microkit_channel ch)
 {
-    microkit_dbg_puts("INFINOS|CONTROL: unexpected notification\n");
+    if (ch != 4U) {
+        microkit_dbg_puts("INFINOS|CONTROL: unexpected notification\n");
+        return;
+    }
+
+    while ((*uart_reg(UART_FR) & UART_FR_RXFE) == 0U) {
+        char c = (char)(*uart_reg(UART_DR) & 0xFFU);
+
+        if (c == '\r' || c == '\n') {
+            uart_puts("\r\n");
+            uart_input[uart_input_length] = '\0';
+            if (uart_command_is("help")) {
+                uart_puts("Commands: help, ps, sysinfo, mem, storage, version, shutdown, exit\r\n");
+            } else if (uart_command_is("ps")) {
+                uart_puts("INFINOS|PROTECTION DOMAINS\r\n");
+                uart_puts("NAME             TYPE\r\n");
+                uart_puts("control          CONTROL\r\n");
+                uart_puts("worker           SERVICE\r\n");
+                uart_puts("object_store     SERVICE\r\n");
+                uart_puts("monitor          SECURITY\r\n");
+                uart_puts("observer         SERVICE\r\n");
+                uart_puts("wasm             RUNTIME\r\n");
+            } else if (uart_command_is("mem")) {
+                uart_memory_command();
+            } else if (uart_command_is("storage")) {
+                uart_storage_command();
+            } else if (uart_command_is("sysinfo")) {
+                uart_puts("INFINOS SYSTEM INFORMATION\r\n");
+                uart_puts("System: InfinOS\r\n");
+                uart_puts("Architecture: AArch64\r\n");
+                uart_puts("Platform: QEMU virt\r\n");
+                uart_puts("Framework: Microkit 2.4.0\r\n");
+                uart_puts("Runtime: WebAssembly (WASM)\r\n");
+                uart_puts("Protection domains: 6\r\n");
+            } else if (uart_command_is("version")) {
+                uart_puts("InfinOS development build\r\n");
+                uart_puts("Architecture: AArch64\r\n");
+            } else if (uart_command_is("shutdown") ||
+                       uart_command_is("exit")) {
+                uart_puts("INFINOS|SHUTDOWN_REQUEST\r\n");
+            } else if (uart_input_length != 0U) {
+                uart_puts("Unknown command. Type help.\r\n");
+            }
+            uart_input_length = 0U;
+            uart_puts("infinos> ");
+        } else if (c == 8 || c == 127) {
+            if (uart_input_length > 0U) {
+                uart_input_length--;
+                uart_puts("\b \b");
+            }
+        } else if (c >= 32 && c <= 126 &&
+                   uart_input_length < UART_INPUT_SIZE - 1U) {
+            uart_input[uart_input_length++] = c;
+            uart_putc(c);
+        }
+    }
+
+    *uart_reg(UART_ICR) = UART_INT_RX | UART_INT_RT;
+    microkit_irq_ack(ch);
 }

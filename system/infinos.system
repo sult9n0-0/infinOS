@@ -7,6 +7,13 @@
     <memory_region name="object_store_staging" size="0x10000"/>
     <!-- Separate transfer buffer shared only by Control and WASM. -->
     <memory_region name="wasm_control_staging" size="0x10000"/>
+    <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
+    <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
+    <memory_region name="framebuffer" size="0x400000" page_size="0x200000"/>
+    <!-- FW_CFG DMA descriptors and RAMFB configuration. -->
+    <memory_region name="fwcfg_dma" size="0x1000"/>
+    <!-- QEMU FW_CFG MMIO registers. -->
+    <memory_region name="fwcfg" size="0x1000" phys_addr="0x09020000"/>
     <domains>
         <domain name="monitor" id="0"/>
         <domain name="control" id="1"/>
@@ -29,6 +36,13 @@
         <program_image path="control.elf"/>
         <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
         <map mr="wasm_control_staging" vaddr="0xA000000" perms="rw"/>
+        <map mr="uart" vaddr="0xB000000" perms="rw" cached="false" setvar_vaddr="uart_regs"/>
+        <map mr="framebuffer" vaddr="0xC000000" perms="rw" setvar_vaddr="framebuffer_vaddr"/>
+        <map mr="fwcfg_dma" vaddr="0xD000000" perms="rw" setvar_vaddr="fwcfg_dma_vaddr"/>
+        <map mr="fwcfg" vaddr="0xE000000" perms="rw" cached="false" setvar_vaddr="fwcfg_regs"/>
+        <setvar symbol="framebuffer_paddr" region_paddr="framebuffer"/>
+        <setvar symbol="fwcfg_dma_paddr" region_paddr="fwcfg_dma"/>
+        <irq irq="33" id="4"/>
     </protection_domain>
 
     <protection_domain name="worker" domain="worker" priority="100" passive="true">
