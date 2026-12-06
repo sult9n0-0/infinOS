@@ -43,6 +43,20 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
     }
 
+    if (operation == INFINOS_STORAGE_OP_GET_INFO) {
+        if (ch != INFINOS_STORAGE_ENDPOINT) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
+        uint64_t capacity = virtio_blk_capacity();
+        microkit_mr_set(0, INFINOS_STORAGE_STATUS_OK);
+        microkit_mr_set(1, (uint32_t)capacity);
+        microkit_mr_set(2, (uint32_t)(capacity >> 32));
+        microkit_mr_set(3, virtio_blk_ready() ? 1U : 0U);
+        return microkit_msginfo_new(
+            0, INFINOS_STORAGE_INFO_RESPONSE_WORDS);
+    }
+
     uint8_t *staging =
         ch == INFINOS_STORAGE_OBJECT_STORE_ENDPOINT
             ? OBJECT_STORE_STORAGE_STAGING

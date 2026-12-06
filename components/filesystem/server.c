@@ -88,6 +88,7 @@ static const infinfs_disk_io_t disk_io = {
 };
 
 static int filesystem_disk_mounted;
+static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
 
 static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
 static infinfs_restore_node_t metadata_after[INFINFS_MAX_NODES];
@@ -427,6 +428,53 @@ static microkit_msginfo handle_list(const char *path)
     return respond(protocol_status(status), (uint32_t)count);
 }
 
+static microkit_msginfo handle_filesystem_stats(void)
+{
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_GET_INFO);
+    microkit_mr_set(2, 0U);
+
+    microkit_msginfo storage_response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(storage_response) != 0 ||
+        microkit_msginfo_get_count(storage_response) !=
+            INFINOS_STORAGE_INFO_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK) {
+        return respond(INFINFS_STATUS_DENIED, 0U);
+    }
+
+    uint32_t capacity_low = (uint32_t)microkit_mr_get(1);
+    uint32_t capacity_high = (uint32_t)microkit_mr_get(2);
+    uint32_t device_ready = (uint32_t)microkit_mr_get(3);
+
+    if (infinfs_snapshot(filesystem_stats_snapshot) != INFINFS_OK) {
+        return respond(INFINFS_STATUS_DENIED, 0U);
+    }
+
+    uint32_t used_nodes = 0U;
+    for (uint32_t i = 0U; i < INFINFS_MAX_NODES; i++) {
+        if (filesystem_stats_snapshot[i].state != 0U) {
+            used_nodes++;
+        }
+    }
+
+    microkit_mr_set(0, INFINFS_STATUS_OK);
+    microkit_mr_set(1, filesystem_disk_mounted ? 1U : 0U);
+    microkit_mr_set(2, device_ready);
+    microkit_mr_set(3, capacity_low);
+    microkit_mr_set(4, capacity_high);
+    microkit_mr_set(5, INFINOS_STORAGE_SECTOR_SIZE);
+    microkit_mr_set(6, used_nodes);
+    microkit_mr_set(7, INFINFS_MAX_NODES);
+
+    return microkit_msginfo_new(
+        0, INFINFS_STATS_RESPONSE_WORDS);
+}
+
 void init(void)
 {
     infinfs_set_storage_backend(&storage_backend);
@@ -471,6 +519,13 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 
     if (version != INFINFS_PROTOCOL_VERSION) {
         return respond(INFINFS_STATUS_INVALID, 0U);
+    }
+
+    if (operation == INFINFS_OP_STATS) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+        return handle_filesystem_stats();
     }
 
     if (operation == INFINFS_OP_INIT) {

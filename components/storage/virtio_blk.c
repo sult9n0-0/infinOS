@@ -46,6 +46,7 @@ uintptr_t virtio_blk_queue_paddr;
 
 static uint32_t configured_queue_size;
 static uint64_t capacity_sectors;
+static int device_ready;
 
 
 #define VIRTIO_DESC_NEXT  1U
@@ -279,7 +280,8 @@ static int virtio_blk_queue_init(void)
 
 int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
 {
-    if (configured_queue_size != VIRTIO_QUEUE_SIZE ||
+    if (!device_ready ||
+        configured_queue_size != VIRTIO_QUEUE_SIZE ||
         output == NULL ||
         sector >= capacity_sectors) {
         return -1;
@@ -396,7 +398,8 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
 
 int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
 {
-    if (configured_queue_size != VIRTIO_QUEUE_SIZE ||
+    if (!device_ready ||
+        configured_queue_size != VIRTIO_QUEUE_SIZE ||
         input == NULL ||
         sector >= capacity_sectors) {
         return -1;
@@ -535,8 +538,17 @@ uint64_t virtio_blk_capacity(void)
     return capacity_sectors;
 }
 
+int virtio_blk_ready(void)
+{
+    return device_ready;
+}
+
 void virtio_blk_probe(void)
 {
+    device_ready = 0;
+    configured_queue_size = 0U;
+    capacity_sectors = 0U;
+
     microkit_dbg_puts(
         "INFINOS|STORAGE: probing VirtIO block device\n");
 
@@ -586,5 +598,6 @@ void virtio_blk_probe(void)
         return;
     }
 
+    device_ready = 1;
     virtio_blk_read_test();
 }

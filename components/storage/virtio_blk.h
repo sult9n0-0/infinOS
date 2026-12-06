@@ -10,6 +10,7 @@ extern uintptr_t virtio_blk_queue_paddr;
 
 void virtio_blk_probe(void);
 uint64_t virtio_blk_capacity(void);
+int virtio_blk_ready(void);
 int virtio_blk_read_sector(uint64_t sector, uint8_t *output);
 int virtio_blk_write_sector(uint64_t sector, const uint8_t *input);
 

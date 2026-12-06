@@ -10,6 +10,7 @@
 #include "wasm_control_protocol.h"
 #include "monitor_protocol.h"
 #include "filesystem_protocol.h"
+#include "storage_protocol.h"
 #include "console_font.h"
 #include "../filesystem/filesystem.h"
 
@@ -2647,24 +2648,64 @@ static void command_dispatch(const char *input, int graphical)
             "Object Store payload capacity: 1048576 bytes\n"
             "Note: configured capacities, not live RAM usage.\n");
     } else if (command_matches(input, "storage")) {
+        microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+        microkit_mr_set(1, INFINFS_OP_STATS);
+
+        microkit_msginfo fs_response = microkit_ppcall(
+            INFINFS_CONTROL_CHANNEL,
+            microkit_msginfo_new(INFINFS_MSG, 2U));
+
+        if (microkit_msginfo_get_label(fs_response) != 0 ||
+            microkit_msginfo_get_count(fs_response) !=
+                INFINFS_STATS_RESPONSE_WORDS ||
+            microkit_mr_get(0) != INFINFS_STATUS_OK) {
+            command_puts(graphical,
+                "Filesystem storage statistics unavailable.\\n");
+        } else {
+            uint32_t mounted = (uint32_t)microkit_mr_get(1);
+            uint32_t ready = (uint32_t)microkit_mr_get(2);
+            uint64_t sectors =
+                ((uint64_t)(uint32_t)microkit_mr_get(4) << 32) |
+                (uint32_t)microkit_mr_get(3);
+            uint32_t sector_size = (uint32_t)microkit_mr_get(5);
+            uint32_t used_nodes = (uint32_t)microkit_mr_get(6);
+            uint32_t total_nodes = (uint32_t)microkit_mr_get(7);
+            uint64_t capacity_bytes = sectors * sector_size;
+
+            command_puts(graphical,
+                "INFINOS PHYSICAL STORAGE\nDevice: ");
+            command_puts(graphical, ready ? "READY\n" : "NOT READY\n");
+            command_puts(graphical, "Capacity: ");
+            command_put_u64(graphical, capacity_bytes);
+            command_puts(graphical, " bytes (");
+            command_put_u64(graphical, sectors);
+            command_puts(graphical, " sectors)\nFilesystem: ");
+            command_puts(graphical, mounted ? "MOUNTED\n" : "VOLATILE / NOT MOUNTED\n");
+            command_puts(graphical, "Namespace nodes: ");
+            command_put_u64(graphical, used_nodes);
+            command_putc(graphical, '/');
+            command_put_u64(graphical, total_nodes);
+            command_puts(graphical, " used\n");
+        }
+
         microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
         microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_STATS);
 
-        microkit_msginfo response = microkit_ppcall(
+        microkit_msginfo object_response = microkit_ppcall(
             INFINOS_OBJECT_STORE_CHANNEL,
             microkit_msginfo_new(
                 INFINOS_OBJECT_STORE_MSG,
                 INFINOS_OBJECT_STORE_STATS_REQUEST_WORDS));
 
-        if (microkit_msginfo_get_label(response) != 0 ||
-            microkit_msginfo_get_count(response) !=
+        if (microkit_msginfo_get_label(object_response) != 0 ||
+            microkit_msginfo_get_count(object_response) !=
                 INFINOS_OBJECT_STORE_STATS_RESPONSE_WORDS ||
             microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
             command_puts(graphical,
-                "Storage statistics unavailable.\n");
+                "Persistent Object Store statistics unavailable.\n");
         } else {
             command_puts(graphical,
-                "INFINOS OBJECT STORAGE (IN-MEMORY)\nObjects: ");
+                "PERSISTENT OBJECT STORE\nObjects: ");
             command_put_u64(graphical, microkit_mr_get(1));
             command_putc(graphical, '/');
             command_put_u64(graphical, microkit_mr_get(2));
