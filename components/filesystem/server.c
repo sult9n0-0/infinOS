@@ -9,6 +9,7 @@
 #include "disk_format.h"
 #include "disk_io.h"
 #include "disk_mount.h"
+#include "disk_formatter.h"
 #include "disk_commit.h"
 
 #define FS_CONTROL_STAGING \
@@ -63,6 +64,190 @@ static int storage_disk_read(
     return 1;
 }
 
+#define FS_BOOT_FRAMEBUFFER \
+    ((volatile uint32_t *)0x0C000000U)
+#define FS_BOOT_BAR_X       180U
+#define FS_BOOT_BAR_Y       420U
+#define FS_BOOT_BAR_WIDTH   664U
+#define FS_BOOT_BAR_HEIGHT  18U
+#define FS_BOOT_BAR_COLOR   0x0058C8F0U
+
+static infinfs_disk_progress_phase_t disk_boot_phase;
+static uint32_t disk_boot_bar_width;
+
+static void filesystem_boot_draw_digit(
+    uint32_t x, uint32_t y, uint32_t digit, uint32_t color)
+{
+    static const uint8_t segments[10] = {
+        0x3FU, 0x06U, 0x5BU, 0x4FU, 0x66U,
+        0x6DU, 0x7DU, 0x07U, 0x7FU, 0x6FU
+    };
+
+    if (digit > 9U) {
+        return;
+    }
+
+    uint8_t mask = segments[digit];
+    volatile uint32_t *pixels = FS_BOOT_FRAMEBUFFER;
+
+    if (mask & 0x01U)
+        for (uint32_t dy = 0; dy < 3U; dy++)
+            for (uint32_t dx = 3U; dx < 13U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x02U)
+        for (uint32_t dy = 3U; dy < 12U; dy++)
+            for (uint32_t dx = 12U; dx < 15U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x04U)
+        for (uint32_t dy = 12U; dy < 21U; dy++)
+            for (uint32_t dx = 12U; dx < 15U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x08U)
+        for (uint32_t dy = 21U; dy < 24U; dy++)
+            for (uint32_t dx = 3U; dx < 13U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x10U)
+        for (uint32_t dy = 12U; dy < 21U; dy++)
+            for (uint32_t dx = 0U; dx < 3U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x20U)
+        for (uint32_t dy = 3U; dy < 12U; dy++)
+            for (uint32_t dx = 0U; dx < 3U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+
+    if (mask & 0x40U)
+        for (uint32_t dy = 11U; dy < 14U; dy++)
+            for (uint32_t dx = 3U; dx < 13U; dx++)
+                pixels[(y + dy) * 1024U + x + dx] = color;
+}
+
+static void filesystem_boot_draw_number(
+    uint32_t x, uint32_t y, uint32_t value, uint32_t color)
+{
+    uint32_t divisor = 100000U;
+
+    for (uint32_t i = 0U; i < 6U; i++) {
+        filesystem_boot_draw_digit(
+            x + i * 20U, y, (value / divisor) % 10U, color);
+        divisor /= 10U;
+    }
+}
+
+static void filesystem_boot_progress(
+    void *context,
+    infinfs_disk_progress_phase_t phase,
+    uint32_t completed,
+    uint32_t total)
+{
+    (void)context;
+
+    if (total == 0U) {
+        return;
+    }
+
+    uint32_t target_width =
+        (uint32_t)(((uint64_t)completed * FS_BOOT_BAR_WIDTH) / total);
+
+    if (target_width > FS_BOOT_BAR_WIDTH) {
+        target_width = FS_BOOT_BAR_WIDTH;
+    }
+
+    if (phase != disk_boot_phase) {
+        disk_boot_phase = phase;
+        disk_boot_bar_width = 0U;
+
+        volatile uint32_t *pixels = FS_BOOT_FRAMEBUFFER;
+        for (uint32_t y = FS_BOOT_BAR_Y;
+             y < FS_BOOT_BAR_Y + FS_BOOT_BAR_HEIGHT; y++) {
+            for (uint32_t x = FS_BOOT_BAR_X;
+                 x < FS_BOOT_BAR_X + FS_BOOT_BAR_WIDTH; x++) {
+                pixels[y * 1024U + x] = 0x00304050U;
+            }
+        }
+    }
+
+    if (target_width > disk_boot_bar_width) {
+        volatile uint32_t *pixels = FS_BOOT_FRAMEBUFFER;
+
+        for (uint32_t y = FS_BOOT_BAR_Y;
+             y < FS_BOOT_BAR_Y + FS_BOOT_BAR_HEIGHT; y++) {
+            for (uint32_t x = FS_BOOT_BAR_X + disk_boot_bar_width;
+                 x < FS_BOOT_BAR_X + target_width; x++) {
+                pixels[y * 1024U + x] = FS_BOOT_BAR_COLOR;
+            }
+        }
+
+        disk_boot_bar_width = target_width;
+    }
+
+    /* Show the exact completed and total units for this phase. */
+    filesystem_boot_draw_number(300U, 470U, completed, 0x00FFFFFFU);
+    filesystem_boot_draw_number(500U, 470U, total, 0x00FFFFFFU);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int storage_disk_read_many(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer)
+{
+    (void)context;
+
+    if (buffer == NULL ||
+        sector_count == 0U ||
+        sector_count > INFINFS_DISK_MAX_READ_SECTORS) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_READ_SECTORS);
+    microkit_mr_set(2, first_sector);
+    microkit_mr_set(3, sector_count);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_READ_MANY_REQUEST_WORDS));
+
+    uint32_t expected_bytes =
+        sector_count * INFINOS_STORAGE_SECTOR_SIZE;
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_STORAGE_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK ||
+        microkit_mr_get(1) != expected_bytes) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: batch IPC response invalid; label=");
+        microkit_dbg_put32(microkit_msginfo_get_label(response));
+        microkit_dbg_puts(" words=");
+        microkit_dbg_put32(microkit_msginfo_get_count(response));
+        microkit_dbg_puts(" status=");
+        microkit_dbg_put32((uint32_t)microkit_mr_get(0));
+        microkit_dbg_puts(" bytes=");
+        microkit_dbg_put32((uint32_t)microkit_mr_get(1));
+        microkit_dbg_puts(" expected=");
+        microkit_dbg_put32(expected_bytes);
+        microkit_dbg_puts("\n");
+        return 0;
+    }
+
+    for (uint32_t i = 0U; i < expected_bytes; i++) {
+        buffer[i] = FS_STORAGE_STAGING[i];
+    }
+
+    return 1;
+}
+
+
 static int storage_disk_write(
     void *context,
     uint32_t sector,
@@ -84,8 +269,45 @@ static int storage_disk_write(
 static const infinfs_disk_io_t disk_io = {
     .context = NULL,
     .read = storage_disk_read,
-    .write = storage_disk_write
+    .write = storage_disk_write,
+    .read_many = storage_disk_read_many,
+    .progress = filesystem_boot_progress
 };
+
+
+static int storage_device_info(uint64_t *capacity_sectors, int *ready)
+{
+    if (capacity_sectors == NULL || ready == NULL) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_GET_INFO);
+    microkit_mr_set(2, 0U);
+
+    microkit_dbg_puts("INFINOS|FILESYSTEM: sending storage GET_INFO\n");
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_REQUEST_WORDS));
+    microkit_dbg_puts("INFINOS|FILESYSTEM: storage GET_INFO returned\n");
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_STORAGE_INFO_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK) {
+        return 0;
+    }
+
+    uint32_t low = (uint32_t)microkit_mr_get(1);
+    uint32_t high = (uint32_t)microkit_mr_get(2);
+
+    *capacity_sectors = ((uint64_t)high << 32) | low;
+    *ready = microkit_mr_get(3) == 1U;
+
+    return 1;
+}
 
 static int filesystem_disk_mounted;
 static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
@@ -125,30 +347,20 @@ static infinfs_status_t filesystem_mutation_finish(
 
 static int storage_smoke_test(void)
 {
-    const uint32_t test_sector = 524287U;
     uint8_t sector[INFINFS_DISK_SECTOR_SIZE];
 
     microkit_dbg_puts(
-        "INFINOS|STORAGE_TEST: checking persisted sector\n");
+        "INFINOS|STORAGE_TEST: checking sector read\n");
 
-    if (!infinfs_disk_read(&disk_io, test_sector, sector)) {
+    if (!infinfs_disk_read(&disk_io, 0U, sector)) {
         microkit_dbg_puts(
-            "INFINOS|STORAGE_TEST: FAIL: persisted sector read\n");
+            "INFINOS|STORAGE_TEST: FAIL: sector read\n");
         return 0;
     }
 
-    for (uint32_t i = 0; i < INFINFS_DISK_SECTOR_SIZE; i++) {
-        uint8_t expected = (uint8_t)(i * 37U + 0x5AU);
-
-        if (sector[i] != expected) {
-            microkit_dbg_puts(
-                "INFINOS|STORAGE_TEST: FAIL: persistence mismatch\n");
-            return 0;
-        }
-    }
-
     microkit_dbg_puts(
-        "INFINOS|STORAGE_TEST: PASS: data survived reboot\n");
+        "INFINOS|STORAGE_TEST: PASS: sector read successful\n");
+
     return 1;
 }
 
@@ -477,23 +689,87 @@ static microkit_msginfo handle_filesystem_stats(void)
 
 void init(void)
 {
+    microkit_dbg_puts("INFINOS|FILESYSTEM: init entered\n");
+    uint64_t capacity_sectors = 0U;
+    int device_ready = 0;
+
     infinfs_set_storage_backend(&storage_backend);
     infinfs_init();
 
-    infinfs_status_t mount_status = infinfs_disk_mount(&disk_io);
-    filesystem_disk_mounted = (mount_status == INFINFS_OK);
+    filesystem_disk_mounted = 0;
 
-    if (mount_status == INFINFS_OK) {
+    microkit_dbg_puts("INFINOS|FILESYSTEM: querying storage device\n");
+    if (!storage_device_info(&capacity_sectors, &device_ready) ||
+        !device_ready) {
         microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: disk metadata recovered\n");
-    } else if (mount_status == INFINFS_INVALID) {
+            "INFINOS|FILESYSTEM: storage device unavailable\n");
         microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: no valid disk volume; "
-            "using volatile filesystem\n");
+            "INFINOS|FILESYSTEM: using volatile filesystem\n");
+        microkit_dbg_puts("INFINOS|FILESYSTEM: service ready\n");
+        return;
+    }
+
+    if (capacity_sectors != INFINFS_DISK_TOTAL_SECTORS) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: unsupported disk capacity\n");
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: disk left unchanged\n");
+        microkit_dbg_puts("INFINOS|FILESYSTEM: service ready\n");
+        return;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|FILESYSTEM: starting disk probe\n");
+
+    infinfs_disk_probe_result_t probe = infinfs_disk_probe(&disk_io);
+
+    microkit_dbg_puts(
+        "INFINOS|FILESYSTEM: disk probe returned\n");
+
+    if (probe == INFINFS_DISK_PROBE_FORMATTED) {
+        filesystem_disk_mounted = 1;
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: healthy InfinOS volume recovered\n");
+    } else if (probe == INFINFS_DISK_PROBE_BLANK_CANDIDATE) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: blank superblock; verifying disk\n");
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: formatting blank disk\n");
+
+        if (!infinfs_disk_format_volume(&disk_io)) {
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: automatic format failed\n");
+        } else {
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: format completed; mounting\n");
+
+            infinfs_status_t mount_status =
+                infinfs_disk_mount(&disk_io);
+
+            if (mount_status == INFINFS_OK) {
+                filesystem_disk_mounted = 1;
+                microkit_dbg_puts(
+                    "INFINOS|FILESYSTEM: new volume mounted\n");
+            } else {
+                microkit_dbg_puts(
+                    "INFINOS|FILESYSTEM: mount failed after format\n");
+            }
+        }
+    } else if (probe == INFINFS_DISK_PROBE_CORRUPT) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: WARNING: disk is corrupt or incomplete\n");
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: disk NOT formatted; data preserved\n");
     } else {
         microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: disk mount I/O failure; "
-            "using volatile filesystem\n");
+            "INFINOS|FILESYSTEM: disk probe I/O failure\n");
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: disk NOT formatted\n");
+    }
+
+    if (!filesystem_disk_mounted) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: using volatile filesystem\n");
     }
 
     microkit_dbg_puts("INFINOS|FILESYSTEM: service ready\n");

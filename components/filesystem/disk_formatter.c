@@ -1,17 +1,71 @@
 #include "disk_formatter.h"
 
 #include "disk_format.h"
+#include "disk_mount.h"
 
-static int sector_is_zero(
-    const uint8_t sector[INFINFS_DISK_SECTOR_SIZE])
+static uint8_t disk_scan_batch[
+    INFINFS_DISK_MAX_READ_SECTORS * INFINFS_DISK_SECTOR_SIZE];
+
+static int sectors_are_zero(
+    const uint8_t *buffer,
+    uint32_t sector_count)
 {
-    for (uint32_t i = 0U; i < INFINFS_DISK_SECTOR_SIZE; i++) {
-        if (sector[i] != 0U) {
+    uint32_t byte_count =
+        sector_count * INFINFS_DISK_SECTOR_SIZE;
+
+    for (uint32_t i = 0U; i < byte_count; i++) {
+        if (buffer[i] != 0U) {
             return 0;
         }
     }
 
     return 1;
+}
+
+static uint32_t next_batch_size(uint32_t remaining)
+{
+    return remaining < INFINFS_DISK_MAX_READ_SECTORS
+        ? remaining
+        : INFINFS_DISK_MAX_READ_SECTORS;
+}
+
+
+infinfs_disk_probe_result_t infinfs_disk_probe(
+    const infinfs_disk_io_t *disk)
+{
+    uint8_t sector[INFINFS_DISK_SECTOR_SIZE];
+    infinfs_disk_superblock_t superblock;
+
+    if (disk == 0 || disk->read == 0) {
+        return INFINFS_DISK_PROBE_IO_ERROR;
+    }
+
+    if (!infinfs_disk_read(
+            disk, INFINFS_DISK_SUPERBLOCK_SECTOR, sector)) {
+        return INFINFS_DISK_PROBE_IO_ERROR;
+    }
+
+    if (sectors_are_zero(sector, 1U)) {
+        /* The formatter must verify every sector before writing. */
+        return INFINFS_DISK_PROBE_BLANK_CANDIDATE;
+    }
+
+    if (!infinfs_disk_superblock_decode(sector, &superblock) ||
+        !infinfs_disk_object_store_extension_validate(sector)) {
+        return INFINFS_DISK_PROBE_CORRUPT;
+    }
+
+    infinfs_status_t status = infinfs_disk_mount(disk);
+
+    if (status == INFINFS_OK) {
+        return INFINFS_DISK_PROBE_FORMATTED;
+    }
+
+    if (status == INFINFS_STORAGE_ERROR) {
+        return INFINFS_DISK_PROBE_IO_ERROR;
+    }
+
+    return INFINFS_DISK_PROBE_CORRUPT;
 }
 
 int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
@@ -25,22 +79,28 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
     }
 
     /*
-     * Refuse to overwrite any existing contents in the
-     * reserved filesystem region.
+     * Refuse to format unless the entire physical disk is zero.
+     * This protects data outside the filesystem metadata regions.
      */
-    for (uint32_t i = 0U; i < INFINFS_DISK_DATA_START; i++) {
-        if (!infinfs_disk_read(disk, i, sector) ||
-            !sector_is_zero(sector)) {
+    for (uint32_t first = 0U;
+         first < INFINFS_DISK_TOTAL_SECTORS;) {
+        uint32_t count = next_batch_size(
+            INFINFS_DISK_TOTAL_SECTORS - first);
+
+        if (!infinfs_disk_read_many(
+                disk, first, count, disk_scan_batch) ||
+            !sectors_are_zero(disk_scan_batch, count)) {
             return 0;
         }
-    }
 
-    for (uint32_t i = INFIN_DISK_OBJECT_STORE_START_SECTOR;
-         i < INFIN_DISK_OBJECT_STORE_END_SECTOR;
-         i++) {
-        if (!infinfs_disk_read(disk, i, sector) ||
-            !sector_is_zero(sector)) {
-            return 0;
+        first += count;
+
+        if (disk->progress != 0) {
+            disk->progress(
+                disk->context,
+                INFINFS_DISK_PROGRESS_VERIFY,
+                first,
+                INFINFS_DISK_TOTAL_SECTORS);
         }
     }
 
@@ -79,6 +139,14 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
                 disk, INFINFS_DISK_METADATA_START + s, sector)) {
             return 0;
         }
+
+        if (disk->progress != 0) {
+            disk->progress(
+                disk->context,
+                INFINFS_DISK_PROGRESS_FORMAT_METADATA,
+                s + 1U,
+                INFINFS_DISK_METADATA_SECTORS);
+        }
     }
 
     /*
@@ -109,6 +177,14 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
                 disk, INFINFS_DISK_BITMAP_START + s, sector)) {
             return 0;
         }
+
+        if (disk->progress != 0) {
+            disk->progress(
+                disk->context,
+                INFINFS_DISK_PROGRESS_FORMAT_BITMAP,
+                s + 1U,
+                INFINFS_DISK_BITMAP_SECTORS);
+        }
     }
 
     /*
@@ -121,6 +197,18 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
         return 0;
     }
 
-    return infinfs_disk_write(
-        disk, INFINFS_DISK_SUPERBLOCK_SECTOR, sector);
+    if (!infinfs_disk_write(
+            disk, INFINFS_DISK_SUPERBLOCK_SECTOR, sector)) {
+        return 0;
+    }
+
+    if (disk->progress != 0) {
+        disk->progress(
+            disk->context,
+            INFINFS_DISK_PROGRESS_FORMAT_COMMIT,
+            1U,
+            1U);
+    }
+
+    return 1;
 }

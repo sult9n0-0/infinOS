@@ -879,14 +879,29 @@ static int test_object_store(void)
     microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: excessive duration\n");
 
     uint64_t capacity_lease_ids[INFINOS_MONITOR_MAX_LEASES];
+    uint32_t capacity_lease_count = 0U;
+
     for (uint32_t i = 0; i < INFINOS_MONITOR_MAX_LEASES; i++) {
-        if (monitor_authorize_capture(
-                published_object_id, &capacity_lease_ids[i]) !=
-                INFINOS_MONITOR_STATUS_OK ||
+        uint32_t status = monitor_authorize_capture(
+            published_object_id, &capacity_lease_ids[i]);
+
+        if (status != INFINOS_MONITOR_STATUS_OK ||
             capacity_lease_ids[i] == 0U) {
-            microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: fill lease table\n");
+            microkit_dbg_puts(
+                "INFINOS|MONITOR_TEST: FAIL: lease allocation index=");
+            microkit_dbg_put32(i);
+            microkit_dbg_puts(" status=");
+            microkit_dbg_put32(status);
+            microkit_dbg_puts("\n");
+
+            for (uint32_t j = 0U; j < capacity_lease_count; j++) {
+                (void)monitor_revoke_raw(
+                    capacity_lease_ids[j], published_object_id);
+            }
             return 0;
         }
+
+        capacity_lease_count++;
     }
 
     if (monitor_authorize_capture(published_object_id, NULL) !=
@@ -1083,11 +1098,36 @@ static int test_object_store(void)
 
     for (size_t i = 0; i < sizeof(sample); i++) {
         if (OBJECT_STORE_STAGING[i] != sample[i]) {
+            microkit_dbg_puts(
+                "INFINOS|OBJECT_STORE_TEST: FAIL: GET data mismatch offset=");
+            microkit_dbg_put32((uint32_t)i);
+            microkit_dbg_puts(" expected=");
+            microkit_dbg_put32(sample[i]);
+            microkit_dbg_puts(" actual=");
+            microkit_dbg_put32(OBJECT_STORE_STAGING[i]);
+            microkit_dbg_puts("\n");
             return 0;
         }
     }
 
-    if (!monitor_authorize_published_object(INFINOS_MONITOR_MAX_LEASE_TICKS)) return 0;
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: GET data matches published object\n");
+
+    if (!monitor_authorize_published_object(
+            INFINOS_MONITOR_MAX_LEASE_TICKS)) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: final lease authorization; lease id=");
+        microkit_dbg_put32((uint32_t)(published_lease_id >> 32));
+        microkit_dbg_put32((uint32_t)published_lease_id);
+        microkit_dbg_puts("\n");
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE_TEST: PASS: final lease authorized; lease id=");
+    microkit_dbg_put32((uint32_t)(published_lease_id >> 32));
+        microkit_dbg_put32((uint32_t)published_lease_id);
+    microkit_dbg_puts("\n");
     return 1;
 }
 
@@ -1896,10 +1936,38 @@ static void ramfb_draw_char_large(uint32_t x, uint32_t y,
 
 static void console_prompt(void);
 
+static void ramfb_draw_text_large(uint32_t x, uint32_t y,
+                                  const char *text,
+                                  uint32_t foreground,
+                                  uint32_t background)
+{
+    while (*text != '\0') {
+        ramfb_draw_char_large(x, y, (unsigned char)*text,
+                              foreground, background);
+        x += 16U;
+        text++;
+    }
+}
+
 static void ramfb_console_boot_screen(void)
 {
     ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
-    console_prompt();
+    ramfb_fill_rect(112U, 48U, 800U, 560U, FB_PANEL);
+
+    /* Large block-letter INFINOS wordmark at the top. */
+    ramfb_draw_text_large(400U, 100U, "INFINOS",
+                          FB_CYAN, FB_PANEL);
+    ramfb_draw_text_large(300U, 205U, "SYSTEM STARTUP",
+                          FB_WHITE, FB_PANEL);
+    ramfb_draw_text_large(260U, 300U, "DISK INITIALIZATION",
+                          FB_MUTED, FB_PANEL);
+
+    ramfb_fill_rect(176U, 416U, 672U, 26U, FB_MUTED);
+    ramfb_fill_rect(180U, 420U, 664U, 18U, 0x00304050U);
+
+    ramfb_draw_text_large(260U, 520U, "LIVE COMPLETED / TOTAL",
+                          FB_MUTED, FB_PANEL);
+
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -2011,6 +2079,21 @@ static void console_write(const char *text)
 static void console_prompt(void)
 {
     console_write_color("infinos>", FB_GREEN);
+}
+
+static void ramfb_console_ready_screen(void)
+{
+    ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+
+    console_cursor_x = 16U;
+    console_cursor_y = 16U;
+
+    console_write_color("INFINOS\n", FB_CYAN);
+    console_write_color("System initialization complete.\n\n",
+                        FB_WHITE);
+    console_prompt();
+
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 
@@ -2454,11 +2537,23 @@ static int command_fs_cat(const char *path, int graphical)
         INFINFS_CONTROL_CHANNEL,
         microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
 
-    if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINFS_STATUS_OK ||
-        microkit_mr_get(1) != file_size) {
+    uint32_t read_status =
+        (microkit_msginfo_get_label(response) == 0 &&
+         microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+         microkit_mr_get(0) == INFINFS_STATUS_OK &&
+         microkit_mr_get(1) == file_size);
+
+    /* Release the authorization regardless of the READ result. */
+    uint32_t revoke_status =
+        monitor_revoke_raw(lease_id, object_words);
+
+    if (!read_status) {
         command_puts(graphical, "cat: authorized read failed\n");
+        return 1;
+    }
+
+    if (revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        command_puts(graphical, "cat: Monitor lease cleanup failed\n");
         return 1;
     }
 
@@ -3221,10 +3316,28 @@ static int test_infinfs(void)
         INFINFS_CONTROL_CHANNEL,
         microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
 
-    if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINFS_STATUS_OK ||
-        microkit_mr_get(1) != payload_size) {
+    /* Save the filesystem response before another IPC overwrites the MRs. */
+    uint32_t filesystem_read_label =
+        microkit_msginfo_get_label(response);
+    uint32_t filesystem_read_count =
+        microkit_msginfo_get_count(response);
+    uint64_t filesystem_read_status = microkit_mr_get(0);
+    uint64_t filesystem_read_size = microkit_mr_get(1);
+
+    /* Release the filesystem authorization even when READ fails. */
+    uint32_t filesystem_revoke_status =
+        monitor_revoke_raw(filesystem_lease_id, object_words);
+
+    if (filesystem_revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: FAIL: lease cleanup\\n");
+        return 0;
+    }
+
+    if (filesystem_read_label != 0 ||
+        filesystem_read_count != INFINFS_RESPONSE_WORDS ||
+        filesystem_read_status != INFINFS_STATUS_OK ||
+        filesystem_read_size != payload_size) {
         microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: authorized read\n");
         return 0;
     }
@@ -3317,26 +3430,19 @@ void init(void)
         microkit_dbg_puts("INFINOS|IPC_TEST: DEGRADED\n");
     }
 
-    /* Object Store and Monitor establish the task-test prerequisites. */
-    object_store_ok = test_object_store();
-
-    if (object_store_ok) {
-        microkit_dbg_puts(
-            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
-    } else {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL\n");
-    }
-
-    /* Storage initialization is independent of the task subsystem. */
+    /*
+     * Initialize InfinFS first. Its passive-domain initialization
+     * probes the disk and formats it only if every sector is zero.
+     */
     storage_ok = test_infinfs_storage();
 
     if (!storage_ok) {
         microkit_dbg_puts("INFINOS|STORAGE_TEST: FAIL\n");
     }
 
-    /* Filesystem integration requires successful storage initialization. */
     if (storage_ok) {
         filesystem_ok = test_infinfs();
+
         if (filesystem_ok == 0) {
             microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL\n");
         } else if (filesystem_ok == 2) {
@@ -3345,6 +3451,19 @@ void init(void)
     } else {
         microkit_dbg_puts(
             "INFINOS|INFINFS_TEST: SKIP: storage unavailable\n");
+    }
+
+    /*
+     * The filesystem must be initialized before persistent
+     * Object Store recovery is attempted.
+     */
+    object_store_ok = test_object_store();
+
+    if (object_store_ok) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
+    } else {
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL\n");
     }
 
     /* Task tests require a valid published object. */
@@ -3443,6 +3562,7 @@ void init(void)
         microkit_dbg_puts("INFINOS|CONTROL: DEGRADED\n");
     }
 
+    ramfb_console_ready_screen();
     uart_puts("\r\ninfinos> ");
 }
 

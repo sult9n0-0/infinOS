@@ -48,6 +48,26 @@ static int backend_error(
     return 0;
 }
 
+static int backend_read_many(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer)
+{
+    uint8_t *disk = context;
+
+    if (sector_count == 0U ||
+        first_sector >= 2U ||
+        sector_count > 2U - first_sector) {
+        return 0;
+    }
+
+    memcpy(buffer,
+           disk + first_sector * INFINFS_DISK_SECTOR_SIZE,
+           sector_count * INFINFS_DISK_SECTOR_SIZE);
+    return 1;
+}
+
 static int check(int condition, const char *name)
 {
     printf("%s: %s\n", condition ? "PASS" : "FAIL", name);
@@ -81,6 +101,41 @@ int main(void)
     failures += !check(
         memcmp(input, output, sizeof(input)) == 0,
         "read data matches written data");
+
+    uint8_t batch_output[2U * INFINFS_DISK_SECTOR_SIZE];
+    infinfs_disk_io_t batch_disk = {
+        .context = memory_disk,
+        .read = backend_read,
+        .write = backend_write,
+        .read_many = backend_read_many
+    };
+
+    memset(batch_output, 0, sizeof(batch_output));
+
+    failures += !check(
+        infinfs_disk_read_many(&batch_disk, 0U, 2U, batch_output),
+        "read multiple sectors through batch callback");
+
+    failures += !check(
+        memcmp(batch_output, memory_disk, sizeof(batch_output)) == 0,
+        "batch callback returns consecutive sector contents");
+
+    failures += !check(
+        !infinfs_disk_read_many(
+            &batch_disk, 1U, 2U, batch_output),
+        "reject batch extending beyond disk");
+
+    failures += !check(
+        !infinfs_disk_read_many(
+            &batch_disk, 0U, 0U, batch_output),
+        "reject empty batch read");
+
+    failures += !check(
+        !infinfs_disk_read_many(
+            &batch_disk, 0U,
+            INFINFS_DISK_MAX_READ_SECTORS + 1U,
+            batch_output),
+        "reject batch larger than configured maximum");
 
     failures += !check(
         !infinfs_disk_read(&disk, INFINFS_DISK_TOTAL_SECTORS,

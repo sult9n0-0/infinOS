@@ -70,6 +70,14 @@ infinfs_status_t infinfs_disk_mount(
 
             node_index++;
         }
+
+        if (disk->progress != 0) {
+            disk->progress(
+                disk->context,
+                INFINFS_DISK_PROGRESS_MOUNT,
+                s + 1U,
+                INFINFS_DISK_METADATA_SECTORS);
+        }
     }
 
     if (node_index != INFINFS_MAX_NODES) {

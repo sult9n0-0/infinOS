@@ -56,7 +56,8 @@ static int device_ready;
 
 #define VIRTIO_REQUEST_HEADER_OFFSET 0x10000U
 #define VIRTIO_REQUEST_DATA_OFFSET   0x10100U
-#define VIRTIO_REQUEST_STATUS_OFFSET 0x10300U
+#define VIRTIO_MAX_READ_SECTORS      1024U
+#define VIRTIO_REQUEST_STATUS_OFFSET 0x90200U
 
 #define VIRTIO_READ_TIMEOUT 10000000U
 
@@ -278,14 +279,22 @@ static int virtio_blk_queue_init(void)
 }
 
 
-int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
+int virtio_blk_read_sectors(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    uint8_t *output)
 {
     if (!device_ready ||
         configured_queue_size != VIRTIO_QUEUE_SIZE ||
         output == NULL ||
-        sector >= capacity_sectors) {
+        sector_count == 0U ||
+        sector_count > VIRTIO_MAX_READ_SECTORS ||
+        first_sector >= capacity_sectors ||
+        (uint64_t)sector_count > capacity_sectors - first_sector) {
         return -1;
     }
+
+    uint32_t byte_count = sector_count * VIRTIO_SECTOR_SIZE;
 
     volatile uint8_t *dma =
         (volatile uint8_t *)virtio_blk_queue_vaddr;
@@ -310,12 +319,15 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
         dma + VIRTIO_REQUEST_STATUS_OFFSET;
 
     /*
-     * Build a three-descriptor read chain:
-     * header -> data -> device-written status.
+     * The batch data buffer occupies [0x10100, 0x90100).
+     * The status byte is at 0x90200, outside that range.
+     *
+     * Descriptor chain:
+     * header -> device-written data -> device-written status.
      */
     header->type = VIRTIO_BLK_T_IN;
-    header->reserved = 0;
-    header->sector = sector;
+    header->reserved = 0U;
+    header->sector = first_sector;
 
     *request_status = 0xFFU;
 
@@ -323,44 +335,42 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
         virtio_blk_queue_paddr + VIRTIO_REQUEST_HEADER_OFFSET;
     desc[0].length = sizeof(virtio_blk_request_t);
     desc[0].flags = VIRTIO_DESC_NEXT;
-    desc[0].next = 1;
+    desc[0].next = 1U;
 
     desc[1].address =
         virtio_blk_queue_paddr + VIRTIO_REQUEST_DATA_OFFSET;
-    desc[1].length = VIRTIO_SECTOR_SIZE;
+    desc[1].length = byte_count;
     desc[1].flags = VIRTIO_DESC_NEXT | VIRTIO_DESC_WRITE;
-    desc[1].next = 2;
+    desc[1].next = 2U;
 
     desc[2].address =
         virtio_blk_queue_paddr + VIRTIO_REQUEST_STATUS_OFFSET;
-    desc[2].length = 1;
+    desc[2].length = 1U;
     desc[2].flags = VIRTIO_DESC_WRITE;
-    desc[2].next = 0;
+    desc[2].next = 0U;
 
     blk_barrier();
 
     uint16_t available_index = avail->index;
     uint16_t expected_used_index = used->index + 1U;
 
-    avail->ring[available_index % VIRTIO_QUEUE_SIZE] = 0;
+    avail->ring[available_index % VIRTIO_QUEUE_SIZE] = 0U;
     avail->index = available_index + 1U;
 
     blk_barrier();
-
-    /* Notify queue zero. */
-    blk_write(VIRTIO_QUEUE_NOTIFY, 0);
+    blk_write(VIRTIO_QUEUE_NOTIFY, 0U);
 
     uint32_t timeout = VIRTIO_READ_TIMEOUT;
 
-    while (used->index != expected_used_index && timeout > 0) {
+    while (used->index != expected_used_index && timeout > 0U) {
         timeout--;
     }
 
     blk_barrier();
 
-    if (timeout == 0) {
+    if (timeout == 0U) {
         microkit_dbg_puts(
-            "INFINOS|STORAGE: sector read timed out\n");
+            "INFINOS|STORAGE: sector batch read timed out\n");
         return -1;
     }
 
@@ -370,7 +380,7 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
     uint32_t completed_id =
         used->ring[completed_index % VIRTIO_QUEUE_SIZE].id;
 
-    if (completed_id != 0) {
+    if (completed_id != 0U) {
         microkit_dbg_puts(
             "INFINOS|STORAGE: unexpected used descriptor\n");
         return -1;
@@ -378,23 +388,28 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
 
     uint8_t status = *request_status;
 
-    if (status != 0) {
+    if (status != 0U) {
         microkit_dbg_puts(
-            "INFINOS|STORAGE: block read returned error status=");
+            "INFINOS|STORAGE: block batch read returned error status=");
         microkit_dbg_put32(status);
         microkit_dbg_puts("\n");
         return -1;
     }
 
-    for (uint32_t i = 0; i < VIRTIO_SECTOR_SIZE; i++) {
+    blk_barrier();
+
+    for (uint32_t i = 0U; i < byte_count; i++) {
         output[i] = data[i];
     }
-
-    blk_barrier();
 
     return 0;
 }
 
+
+int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
+{
+    return virtio_blk_read_sectors(sector, 1U, output);
+}
 
 int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
 {

@@ -82,7 +82,7 @@ $(BUILD_DIR)/virtio_blk.o: components/storage/virtio_blk.c components/storage/vi
 $(BUILD_DIR)/storage.elf: $(BUILD_DIR)/storage_server.o $(BUILD_DIR)/virtio_blk.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
-$(BUILD_DIR)/filesystem_server.o: components/filesystem/server.c components/filesystem/filesystem.h interfaces/filesystem_protocol.h interfaces/object_store_protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/filesystem_server.o: components/filesystem/server.c components/filesystem/filesystem.h components/filesystem/disk_formatter.h components/filesystem/disk_mount.h interfaces/filesystem_protocol.h interfaces/object_store_protocol.h interfaces/storage_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
 $(BUILD_DIR)/filesystem_string.o: components/filesystem/string.c components/filesystem/string.h | $(BUILD_DIR)
@@ -100,13 +100,16 @@ $(BUILD_DIR)/filesystem_disk_bitmap.o: components/filesystem/disk_bitmap.c compo
 $(BUILD_DIR)/filesystem_disk_io.o: components/filesystem/disk_io.c components/filesystem/disk_io.h components/filesystem/disk_format.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
+$(BUILD_DIR)/filesystem_disk_formatter.o: components/filesystem/disk_formatter.c components/filesystem/disk_formatter.h components/filesystem/disk_io.h components/filesystem/disk_format.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
 $(BUILD_DIR)/filesystem_disk_mount.o: components/filesystem/disk_mount.c components/filesystem/disk_mount.h components/filesystem/disk_format.h components/filesystem/filesystem.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
 $(BUILD_DIR)/filesystem_disk_commit.o: components/filesystem/disk_commit.c components/filesystem/disk_commit.h components/filesystem/disk_io.h components/filesystem/filesystem.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
-$(BUILD_DIR)/filesystem.elf: $(BUILD_DIR)/filesystem_server.o $(BUILD_DIR)/filesystem_core.o $(BUILD_DIR)/filesystem_string.o $(BUILD_DIR)/filesystem_disk_format.o $(BUILD_DIR)/filesystem_disk_bitmap.o $(BUILD_DIR)/filesystem_disk_io.o $(BUILD_DIR)/filesystem_disk_mount.o $(BUILD_DIR)/filesystem_disk_commit.o
+$(BUILD_DIR)/filesystem.elf: $(BUILD_DIR)/filesystem_server.o $(BUILD_DIR)/filesystem_core.o $(BUILD_DIR)/filesystem_string.o $(BUILD_DIR)/filesystem_disk_format.o $(BUILD_DIR)/filesystem_disk_bitmap.o $(BUILD_DIR)/filesystem_disk_io.o $(BUILD_DIR)/filesystem_disk_mount.o $(BUILD_DIR)/filesystem_disk_formatter.o $(BUILD_DIR)/filesystem_disk_commit.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD_DIR)/monitor.o: components/monitor/monitor.c | $(BUILD_DIR)
@@ -116,7 +119,26 @@ $(BUILD_DIR)/monitor.elf: $(BUILD_DIR)/monitor.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(WAMR_ARCHIVE):
-	cmake -S $(WAMR_DIR) -B $(WAMR_BUILD_DIR) -DWAMR_BUILD_LIBC_BUILTIN=0
+	cmake -S $(WAMR_DIR) -B $(WAMR_BUILD_DIR) \
+                -DCMAKE_SYSTEM_NAME=Generic \
+                -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+                -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+                -DCMAKE_C_COMPILER=clang \
+                -DCMAKE_C_COMPILER_TARGET=aarch64-none-elf \
+                -DCMAKE_ASM_COMPILER=clang \
+                -DCMAKE_ASM_COMPILER_TARGET=aarch64-none-elf \
+                -DCMAKE_C_FLAGS="-ffreestanding -mstrict-align -I$(BOARD_DIR)/include" \
+                -DCMAKE_ASM_FLAGS="-mstrict-align" \
+                -DWAMR_BUILD_TARGET=AARCH64 \
+                -DWAMR_BUILD_PLATFORM=infinos \
+                -DWAMR_BUILD_LIBC_BUILTIN=0 \
+                -DWAMR_BUILD_LIBC_WASI=0 \
+                -DWAMR_BUILD_AOT=0 \
+                -DWAMR_BUILD_JIT=0 \
+                -DWAMR_BUILD_FAST_JIT=0 \
+                -DWAMR_BUILD_LIB_PTHREAD=0 \
+                -DWAMR_BUILD_LIB_WASI_THREADS=0 \
+                -DWAMR_BUILD_THREAD_MGR=0
 	cmake --build $(WAMR_BUILD_DIR) --target vmlib -j$(WAMR_BUILD_JOBS)
 
 $(BUILD_DIR)/guest_module.wasm: components/wasm/test_module.c | $(BUILD_DIR)

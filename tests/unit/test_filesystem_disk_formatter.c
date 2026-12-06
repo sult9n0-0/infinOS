@@ -10,7 +10,10 @@ static uint8_t memory_disk[
     TEST_DISK_SECTORS * INFINFS_DISK_SECTOR_SIZE];
 
 static int failed_write_sector = -1;
+static int failed_read_sector = -1;
 static uint32_t write_attempts;
+static uint32_t batch_read_attempts;
+static uint32_t largest_batch_read;
 
 static int backend_read(
     void *context,
@@ -19,7 +22,8 @@ static int backend_read(
 {
     uint8_t *disk = context;
 
-    if (sector >= TEST_DISK_SECTORS) {
+    if (sector >= TEST_DISK_SECTORS ||
+        (int)sector == failed_read_sector) {
         return 0;
     }
 
@@ -47,6 +51,40 @@ static int backend_write(
     memcpy(&disk[sector * INFINFS_DISK_SECTOR_SIZE],
            buffer,
            INFINFS_DISK_SECTOR_SIZE);
+
+    return 1;
+}
+
+static int backend_read_many(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer)
+{
+    uint8_t *disk = context;
+
+    batch_read_attempts++;
+
+    if (sector_count == 0U ||
+        sector_count > INFINFS_DISK_MAX_READ_SECTORS ||
+        first_sector >= TEST_DISK_SECTORS ||
+        sector_count > TEST_DISK_SECTORS - first_sector) {
+        return 0;
+    }
+
+    if (sector_count > largest_batch_read) {
+        largest_batch_read = sector_count;
+    }
+
+    for (uint32_t i = 0U; i < sector_count; i++) {
+        if ((int)(first_sector + i) == failed_read_sector) {
+            return 0;
+        }
+    }
+
+    memcpy(buffer,
+           &disk[first_sector * INFINFS_DISK_SECTOR_SIZE],
+           sector_count * INFINFS_DISK_SECTOR_SIZE);
 
     return 1;
 }
@@ -112,12 +150,38 @@ int main(void)
     infinfs_disk_io_t disk = {
         .context = memory_disk,
         .read = backend_read,
-        .write = backend_write
+        .write = backend_write,
+        .read_many = backend_read_many
     };
 
     memset(memory_disk, 0, sizeof(memory_disk));
     failed_write_sector = -1;
+    failed_read_sector = -1;
     write_attempts = 0U;
+    batch_read_attempts = 0U;
+    largest_batch_read = 0U;
+
+    failures += !check(
+        infinfs_disk_probe(&disk) ==
+            INFINFS_DISK_PROBE_BLANK_CANDIDATE,
+        "probe identifies a zero superblock as a blank candidate");
+
+    failures += !check(
+        batch_read_attempts == 0U,
+        "blank-candidate probe does not scan the entire disk");
+
+    failed_read_sector = 9;
+    write_attempts = 0U;
+
+    failures += !check(
+        !infinfs_disk_format_volume(&disk),
+        "formatter rejects a disk when a batch read fails");
+
+    failures += !check(
+        write_attempts == 0U,
+        "failed full-disk verification performs no writes");
+
+    failed_read_sector = -1;
 
     failures += !check(
         infinfs_disk_format_volume(&disk),
@@ -171,6 +235,27 @@ int main(void)
         infinfs_disk_mount(&disk) == INFINFS_OK,
         "mount freshly formatted filesystem");
 
+    failures += !check(
+        infinfs_disk_probe(&disk) == INFINFS_DISK_PROBE_FORMATTED,
+        "probe identifies healthy formatted volume");
+
+    uint32_t corrupt_offset =
+        INFINFS_DISK_METADATA_START * INFINFS_DISK_SECTOR_SIZE + 8U;
+    uint8_t saved_byte = memory_disk[corrupt_offset];
+    memory_disk[corrupt_offset] ^= 0x5AU;
+
+    failures += !check(
+        infinfs_disk_probe(&disk) == INFINFS_DISK_PROBE_CORRUPT,
+        "probe rejects corrupted filesystem metadata");
+
+    memory_disk[corrupt_offset] = saved_byte;
+
+    failed_read_sector = (int)INFINFS_DISK_METADATA_START;
+    failures += !check(
+        infinfs_disk_probe(&disk) == INFINFS_DISK_PROBE_IO_ERROR,
+        "probe reports metadata read failure");
+    failed_read_sector = -1;
+
     /*
      * A second format must refuse to overwrite the filesystem.
      */
@@ -199,9 +284,33 @@ int main(void)
         "reserved-region refusal performs no writes");
 
     /*
+     * Nonzero data outside filesystem metadata must never
+     * be mistaken for a blank disk or overwritten.
+     */
+    memset(memory_disk, 0, sizeof(memory_disk));
+    memory_disk[
+        (INFINFS_DISK_DATA_START + 10U) *
+        INFINFS_DISK_SECTOR_SIZE] = 0xA5U;
+    write_attempts = 0U;
+
+    failures += !check(
+        infinfs_disk_probe(&disk) ==
+            INFINFS_DISK_PROBE_BLANK_CANDIDATE,
+        "probe identifies zero-superblock disk as a candidate");
+
+    failures += !check(
+        !infinfs_disk_format_volume(&disk),
+        "refuse to format disk with existing data-region contents");
+
+    failures += !check(
+        write_attempts == 0U,
+        "data-region refusal performs no writes");
+
+    /*
      * Simulate an interrupted format. The superblock must
      * remain zero when a metadata write fails.
      */
+    memset(memory_disk, 0, sizeof(memory_disk));
     memset(memory_disk, 0, sizeof(memory_disk));
     failed_write_sector = 2;
     write_attempts = 0U;

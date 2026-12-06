@@ -15,10 +15,34 @@ typedef int (*infinfs_disk_write_fn)(
     uint32_t sector,
     const uint8_t buffer[INFINFS_DISK_SECTOR_SIZE]);
 
+#define INFINFS_DISK_MAX_READ_SECTORS 1024U
+
+typedef enum {
+    INFINFS_DISK_PROGRESS_VERIFY = 1,
+    INFINFS_DISK_PROGRESS_FORMAT_METADATA,
+    INFINFS_DISK_PROGRESS_FORMAT_BITMAP,
+    INFINFS_DISK_PROGRESS_FORMAT_COMMIT,
+    INFINFS_DISK_PROGRESS_MOUNT
+} infinfs_disk_progress_phase_t;
+
+typedef void (*infinfs_disk_progress_fn)(
+    void *context,
+    infinfs_disk_progress_phase_t phase,
+    uint32_t completed,
+    uint32_t total);
+
+typedef int (*infinfs_disk_read_many_fn)(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer);
+
 typedef struct {
     void *context;
     infinfs_disk_read_fn read;
     infinfs_disk_write_fn write;
+    infinfs_disk_read_many_fn read_many;
+    infinfs_disk_progress_fn progress;
 } infinfs_disk_io_t;
 
 int infinfs_disk_read(
@@ -30,5 +54,11 @@ int infinfs_disk_write(
     const infinfs_disk_io_t *disk,
     uint32_t sector,
     const uint8_t buffer[INFINFS_DISK_SECTOR_SIZE]);
+
+int infinfs_disk_read_many(
+    const infinfs_disk_io_t *disk,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer);
 
 #endif

@@ -12,7 +12,7 @@
     <!-- InfinFS <-> Object Store transfer buffer. -->
     <memory_region name="filesystem_object_store_staging" size="0x10000"/>
     <!-- InfinFS <-> Storage sector transfer buffer. -->
-    <memory_region name="filesystem_storage_staging" size="0x1000"/>
+    <memory_region name="filesystem_storage_staging" size="0x80000"/>
     <memory_region name="object_store_storage_staging" size="0x1000"/>
     <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
     <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
@@ -91,6 +91,7 @@
         <map mr="filesystem_control_staging" vaddr="0x11000000" perms="rw"/>
         <map mr="filesystem_object_store_staging" vaddr="0x12000000" perms="rw"/>
         <map mr="filesystem_storage_staging" vaddr="0x13000000" perms="rw"/>
+        <map mr="framebuffer" vaddr="0xC000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="wasm" domain="wasm" priority="90" stack_size="0x10000">
