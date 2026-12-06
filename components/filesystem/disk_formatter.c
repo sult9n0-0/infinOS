@@ -121,12 +121,6 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
         return 0;
     }
 
-    uint32_t checksum = infinfs_disk_crc32(sector, 508U);
-    sector[508] = (uint8_t)(checksum & 0xFFU);
-    sector[509] = (uint8_t)((checksum >> 8) & 0xFFU);
-    sector[510] = (uint8_t)((checksum >> 16) & 0xFFU);
-    sector[511] = (uint8_t)((checksum >> 24) & 0xFFU);
-
     return infinfs_disk_write(
         disk, INFINFS_DISK_SUPERBLOCK_SECTOR, sector);
 }
