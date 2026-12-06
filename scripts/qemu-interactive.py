@@ -11,6 +11,17 @@ import tty
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+disk_image = Path(os.environ.get(
+    "INFINOS_DISK_IMAGE",
+    "disk/infinos-data.qcow2",
+))
+if not disk_image.is_absolute():
+    disk_image = ROOT / disk_image
+disk_image = disk_image.resolve()
+
+if not disk_image.is_file():
+    raise RuntimeError(f"Disk image does not exist: {disk_image}")
 SERIAL_PATH = f"/tmp/infinos-serial-{os.getpid()}.sock"
 MONITOR_PATH = f"/tmp/infinos-monitor-{os.getpid()}.sock"
 SHUTDOWN_TOKEN = b"INFINOS|SHUTDOWN_REQUEST"
@@ -45,7 +56,7 @@ try:
         "-device", "ramfb",
         "-device", "virtio-keyboard-device",
         "-drive",
-        "if=none,file=disk/infinos-data.qcow2,format=qcow2,id=infinos_disk",
+        f"if=none,file={disk_image},format=qcow2,id=infinos_disk",
         "-device", "virtio-blk-device,drive=infinos_disk",
         "-m", "2G",
         "-display", "gtk",

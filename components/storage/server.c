@@ -7,6 +7,9 @@
 #define STORAGE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_STORAGE_STAGING_ADDRESS)
 
+#define OBJECT_STORE_STORAGE_STAGING \
+    ((uint8_t *)(uintptr_t)INFINOS_STORAGE_OBJECT_STORE_STAGING_ADDRESS)
+
 static microkit_msginfo respond(uint32_t status, uint32_t value)
 {
     microkit_mr_set(0, status);
@@ -24,7 +27,8 @@ void init(void)
 
 microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 {
-    if (ch != INFINOS_STORAGE_ENDPOINT ||
+    if ((ch != INFINOS_STORAGE_ENDPOINT &&
+         ch != INFINOS_STORAGE_OBJECT_STORE_ENDPOINT) ||
         microkit_msginfo_get_label(msginfo) != INFINOS_STORAGE_MSG ||
         microkit_msginfo_get_count(msginfo) !=
             INFINOS_STORAGE_REQUEST_WORDS) {
@@ -39,12 +43,17 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
     }
 
+    uint8_t *staging =
+        ch == INFINOS_STORAGE_OBJECT_STORE_ENDPOINT
+            ? OBJECT_STORE_STORAGE_STAGING
+            : STORAGE_STAGING;
+
     if (operation == INFINOS_STORAGE_OP_READ_SECTOR) {
-        if (virtio_blk_read_sector(sector, STORAGE_STAGING) != 0) {
+        if (virtio_blk_read_sector(sector, staging) != 0) {
             return respond(INFINOS_STORAGE_STATUS_IO, 0U);
         }
     } else if (operation == INFINOS_STORAGE_OP_WRITE_SECTOR) {
-        if (virtio_blk_write_sector(sector, STORAGE_STAGING) != 0) {
+        if (virtio_blk_write_sector(sector, staging) != 0) {
             return respond(INFINOS_STORAGE_STATUS_IO, 0U);
         }
     } else {

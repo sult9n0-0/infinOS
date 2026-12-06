@@ -13,6 +13,7 @@
     <memory_region name="filesystem_object_store_staging" size="0x10000"/>
     <!-- InfinFS <-> Storage sector transfer buffer. -->
     <memory_region name="filesystem_storage_staging" size="0x1000"/>
+    <memory_region name="object_store_storage_staging" size="0x1000"/>
     <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
     <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
     <memory_region name="framebuffer" size="0x400000" page_size="0x200000"/>
@@ -82,6 +83,7 @@
         <program_image path="object_store.elf"/>
         <map mr="object_store_staging" vaddr="0x9000000" perms="rw"/>
         <map mr="filesystem_object_store_staging" vaddr="0x12000000" perms="rw"/>
+        <map mr="object_store_storage_staging" vaddr="0x14000000" perms="rw"/>
     </protection_domain>
 
     <protection_domain name="infinfs" domain="infinfs" priority="100" passive="true" stack_size="0x10000">
@@ -137,6 +139,10 @@
         <end pd="infinfs" id="2" pp="true"/>
         <end pd="storage" id="0"/>
     </channel>
+    <channel>
+        <end pd="object_store" id="3" pp="true"/>
+        <end pd="storage" id="1"/>
+    </channel>
 
 
     <protection_domain name="storage" domain="storage" priority="102">
@@ -148,6 +154,7 @@
              perms="rw"
              setvar_vaddr="virtio_blk_queue_vaddr"/>
         <map mr="filesystem_storage_staging" vaddr="0x13000000" perms="rw"/>
+        <map mr="object_store_storage_staging" vaddr="0x14000000" perms="rw"/>
         <setvar symbol="virtio_blk_queue_paddr"
                 region_paddr="virtio_blk_queue"/>
     </protection_domain>

@@ -42,6 +42,45 @@ int main(void)
         !infinfs_bitmap_is_allocated(bitmap, first),
         "released sectors are free");
 
+    failures += check(
+        infinfs_bitmap_is_allocated(
+            bitmap, INFIN_DISK_OBJECT_STORE_START_SECTOR),
+        "object-store start sector is reserved");
+
+    failures += check(
+        infinfs_bitmap_is_allocated(
+            bitmap, INFIN_DISK_OBJECT_STORE_END_SECTOR - 1U),
+        "object-store final sector is reserved");
+
+    failures += check(
+        !infinfs_bitmap_release(
+            bitmap,
+            INFIN_DISK_OBJECT_STORE_START_SECTOR,
+            1U),
+        "cannot release reserved object-store sector");
+
+    failures += check(
+        !infinfs_bitmap_release(
+            bitmap,
+            INFIN_DISK_OBJECT_STORE_START_SECTOR - 1U,
+            2U),
+        "cannot release extent crossing reservation");
+
+    uint32_t before_reservation =
+        INFIN_DISK_OBJECT_STORE_START_SECTOR -
+        INFINFS_DISK_DATA_START;
+
+    for (uint32_t bit = 0U; bit < before_reservation; bit++) {
+        bitmap[bit / 8U] |= (uint8_t)(1U << (bit % 8U));
+    }
+
+    uint32_t after_reservation = 0U;
+
+    failures += check(
+        infinfs_bitmap_allocate(bitmap, 1U, &after_reservation) &&
+        after_reservation == INFIN_DISK_OBJECT_STORE_END_SECTOR,
+        "allocator skips reserved region");
+
     infinfs_bitmap_init(bitmap);
 
     uint32_t a = 0U;

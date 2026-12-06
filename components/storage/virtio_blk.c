@@ -45,6 +45,7 @@ uintptr_t virtio_blk_queue_vaddr;
 uintptr_t virtio_blk_queue_paddr;
 
 static uint32_t configured_queue_size;
+static uint64_t capacity_sectors;
 
 
 #define VIRTIO_DESC_NEXT  1U
@@ -279,7 +280,8 @@ static int virtio_blk_queue_init(void)
 int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
 {
     if (configured_queue_size != VIRTIO_QUEUE_SIZE ||
-        output == NULL) {
+        output == NULL ||
+        sector >= capacity_sectors) {
         return -1;
     }
 
@@ -395,7 +397,8 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
 int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
 {
     if (configured_queue_size != VIRTIO_QUEUE_SIZE ||
-        input == NULL) {
+        input == NULL ||
+        sector >= capacity_sectors) {
         return -1;
     }
 
@@ -526,6 +529,12 @@ static void virtio_blk_read_test(void)
     blk_log("INFINOS|STORAGE: first four bytes=", first_word);
 }
 
+
+uint64_t virtio_blk_capacity(void)
+{
+    return capacity_sectors;
+}
+
 void virtio_blk_probe(void)
 {
     microkit_dbg_puts(
@@ -553,7 +562,7 @@ void virtio_blk_probe(void)
     uint32_t capacity_high =
         blk_read(VIRTIO_CONFIG + VIRTIO_BLK_CAPACITY_HIGH);
 
-    uint64_t capacity_sectors =
+    capacity_sectors =
         ((uint64_t)capacity_high << 32) | capacity_low;
 
     uint64_t capacity_bytes =

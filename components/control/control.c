@@ -11,6 +11,7 @@
 #include "monitor_protocol.h"
 #include "filesystem_protocol.h"
 #include "console_font.h"
+#include "../filesystem/filesystem.h"
 
 uintptr_t uart_regs;
 
@@ -703,31 +704,139 @@ static int test_object_store(void)
         'i', 'm', 'm', 'u', 't', 'a', 'b', 'l', 'e'
     };
 
-    for (size_t i = 0; i < sizeof(sample); i++) {
-        OBJECT_STORE_STAGING[i] = sample[i];
+    /*
+     * SHA-256("InfinOS\\0immutable"), represented in digest byte order.
+     * This lets us look up the same object before attempting to publish it.
+     */
+    static const uint8_t expected_object_id[32] = {
+        0x70, 0xb4, 0x01, 0x07, 0x0c, 0x85, 0xbc, 0x49,
+        0xa0, 0xca, 0xe2, 0x00, 0x68, 0x7d, 0xdc, 0xdb,
+        0x3a, 0x7a, 0x98, 0xe2, 0x14, 0xed, 0x86, 0x70,
+        0x35, 0x53, 0xf6, 0x30, 0xcf, 0xe2, 0x6a, 0xe6
+    };
+
+    for (uint32_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+        uint64_t word = 0U;
+        for (uint32_t byte = 0; byte < 8U; byte++) {
+            word |= (uint64_t)expected_object_id[i * 8U + byte]
+                    << (byte * 8U);
+        }
+        published_object_id[i] = word;
     }
 
-    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
-    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_PUT);
-    microkit_mr_set(2, sizeof(sample));
-
-    microkit_msginfo put_response = microkit_ppcall(
-        INFINOS_OBJECT_STORE_CHANNEL,
-        microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
-                             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS));
-
-    if (microkit_msginfo_get_label(put_response) != 0 ||
-        microkit_msginfo_get_count(put_response) !=
-            INFINOS_OBJECT_STORE_PUT_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
+    uint64_t recovery_lease_id = 0U;
+    if (!monitor_authorize_object(
+            expected_object_id,
+            INFINOS_MONITOR_COUNTER_HZ * 5U,
+            &recovery_lease_id)) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: recovery authorization\n");
         return 0;
     }
 
-    for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
-        published_object_id[i] =
-            microkit_mr_get((seL4_Uint8)(i + 1U));
+    /* Look up the deterministic object before any PUT can create it. */
+    for (size_t i = 0; i < sizeof(sample); i++) {
+        OBJECT_STORE_STAGING[i] = 0U;
     }
 
+    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GET);
+    microkit_mr_set(2, recovery_lease_id);
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), published_object_id[i]);
+    }
+
+    microkit_msginfo recovery_response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
+                             INFINOS_OBJECT_STORE_GET_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(recovery_response) != 0) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: recovery GET label\n");
+        return 0;
+    }
+
+    uint32_t recovery_status = (uint32_t)microkit_mr_get(0);
+    uint32_t recovery_count =
+        microkit_msginfo_get_count(recovery_response);
+
+    if (recovery_status == INFINOS_OBJECT_STORE_STATUS_OK) {
+        if (recovery_count != INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
+            microkit_mr_get(1) != sizeof(sample)) {
+            microkit_dbg_puts(
+                "INFINOS|OBJECT_STORE_TEST: FAIL: recovered size\n");
+            return 0;
+        }
+
+        for (size_t i = 0; i < sizeof(sample); i++) {
+            if (OBJECT_STORE_STAGING[i] != sample[i]) {
+                microkit_dbg_puts(
+                    "INFINOS|OBJECT_STORE_TEST: FAIL: recovered content\n");
+                return 0;
+            }
+        }
+
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: RECOVERY PASS: existing object verified\n");
+    } else if (recovery_status == INFINOS_OBJECT_STORE_STATUS_NOT_FOUND) {
+        if (recovery_count != 1U) {
+            microkit_dbg_puts(
+                "INFINOS|OBJECT_STORE_TEST: FAIL: NOT_FOUND response shape\n");
+            return 0;
+        }
+
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: first boot; object not found\n");
+
+        for (size_t i = 0; i < sizeof(sample); i++) {
+            OBJECT_STORE_STAGING[i] = sample[i];
+        }
+
+        microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+        microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_PUT);
+        microkit_mr_set(2, sizeof(sample));
+
+        microkit_msginfo put_response = microkit_ppcall(
+            INFINOS_OBJECT_STORE_CHANNEL,
+            microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
+                                 INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS));
+
+        if (microkit_msginfo_get_label(put_response) != 0 ||
+            microkit_msginfo_get_count(put_response) !=
+                INFINOS_OBJECT_STORE_PUT_RESPONSE_WORDS ||
+            microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
+            microkit_dbg_puts(
+                "INFINOS|OBJECT_STORE_TEST: FAIL: initial PUT\n");
+            return 0;
+        }
+
+        for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
+            if (microkit_mr_get((seL4_Uint8)(i + 1U)) !=
+                published_object_id[i]) {
+                microkit_dbg_puts(
+                    "INFINOS|OBJECT_STORE_TEST: FAIL: unexpected object ID\n");
+                return 0;
+            }
+        }
+
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: initial object persisted\n");
+    } else {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE_TEST: FAIL: unexpected recovery status\n");
+        microkit_dbg_put32(recovery_status);
+        return 0;
+    }
+
+    if (monitor_revoke_raw(
+            recovery_lease_id, published_object_id) !=
+        INFINOS_MONITOR_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|MONITOR_TEST: FAIL: recovery lease cleanup\n");
+        return 0;
+    }
 
     published_object_ready = 1;
 
@@ -1083,6 +1192,7 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 }
 
 static uint32_t ipc_tests_passed;
+static uint32_t ipc_tests_failed;
 
 #define CHECK_IPC(name, label, count, version, task, payload, expected) \
     do { \
@@ -1090,8 +1200,8 @@ static uint32_t ipc_tests_passed;
                                  expected)) { \
             ipc_tests_passed++; \
         } else { \
+            ipc_tests_failed++; \
             microkit_dbg_puts("INFINOS|IPC_TEST: FAIL: " name "\n"); \
-            return; \
         } \
     } while (0)
 
@@ -2111,7 +2221,8 @@ static void console_history_load(size_t position)
         console_emit_char((unsigned char)console_input[j], FB_WHITE);
 }
 
-static int console_shift;
+static int console_left_shift;
+static int console_right_shift;
 static int console_caps;
 
 
@@ -2158,12 +2269,363 @@ static int command_matches(const char *input, const char *name)
     return input[i] == 0 && name[i] == 0;
 }
 
+
+static int infinfs_path_request(uint32_t operation, const char *path);
+
+static int command_fs_list(const char *path, int graphical)
+{
+    size_t length = 0U;
+
+    while (path[length] != '\0')
+        length++;
+
+    if (length == 0U || length >= INFINFS_PATH_MAX) {
+        command_puts(graphical, "ls: invalid path\n");
+        return 1;
+    }
+
+    for (size_t i = 0U; i < length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LIST);
+    microkit_mr_set(2, length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        command_puts(graphical, "ls: unable to list directory\n");
+        return 1;
+    }
+
+    size_t count = (size_t)microkit_mr_get(1);
+    if (count > INFINFS_MAX_ENTRIES) {
+        command_puts(graphical, "ls: invalid entry count\n");
+        return 1;
+    }
+
+    const infinfs_entry_t *entries =
+        (const infinfs_entry_t *)(const void *)FILESYSTEM_CONTROL_STAGING;
+
+    if (count == 0U) {
+        command_puts(graphical, "(empty)\n");
+        return 1;
+    }
+
+    for (size_t i = 0U; i < count; i++) {
+        command_puts(graphical,
+            entries[i].type == INFINFS_DIRECTORY ? "DIR  " : "FILE ");
+        command_puts(graphical, entries[i].name);
+
+        if (entries[i].type == INFINFS_FILE) {
+            command_puts(graphical, "  ");
+            command_put_u64(graphical, entries[i].size);
+            command_puts(graphical, " bytes");
+        }
+
+        command_puts(graphical, "\n");
+    }
+
+    return 1;
+}
+
+static int command_fs_path_operation(
+    const char *name, uint32_t operation,
+    const char *path, int graphical)
+{
+    if (!infinfs_path_request(operation, path)) {
+        command_puts(graphical, name);
+        command_puts(graphical, ": filesystem request failed\n");
+        return 1;
+    }
+
+    command_puts(graphical, name);
+    command_puts(graphical, ": OK\n");
+    return 1;
+}
+
+
+static int command_fs_write_buffer(
+    size_t path_length, size_t data_length, int graphical)
+{
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_WRITE);
+    microkit_mr_set(2, path_length);
+    microkit_mr_set(3, data_length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_WRITE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(1) != data_length) {
+        command_puts(graphical, "write: filesystem write failed\n");
+        return 1;
+    }
+
+    command_puts(graphical, "write: OK (");
+    command_put_u64(graphical, data_length);
+    command_puts(graphical, " bytes)\n");
+    return 1;
+}
+
+static int command_fs_cat(const char *path, int graphical)
+{
+    size_t path_length = 0U;
+
+    while (path[path_length] != '\0')
+        path_length++;
+
+    if (path_length == 0U || path_length >= INFINFS_PATH_MAX) {
+        command_puts(graphical, "cat: invalid path\n");
+        return 1;
+    }
+
+    /* LOOKUP obtains the current size and exact object identity. */
+    for (size_t i = 0; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        command_puts(graphical, "cat: file lookup failed\n");
+        return 1;
+    }
+
+    size_t file_size = (size_t)microkit_mr_get(1);
+
+    if (file_size > INFINFS_MAX_FILE_SIZE ||
+        file_size > INFINFS_CONTROL_STAGING_SIZE) {
+        command_puts(graphical, "cat: invalid file size\n");
+        return 1;
+    }
+
+    uint64_t object_words[INFINFS_OBJECT_ID_WORDS];
+    uint8_t object_id[32];
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++) {
+        object_words[i] = microkit_mr_get((seL4_Uint8)(i + 2U));
+
+        for (size_t j = 0; j < 8U; j++) {
+            object_id[i * 8U + j] =
+                (uint8_t)(object_words[i] >> (j * 8U));
+        }
+    }
+
+    /* Preserve the Monitor authorization requirement for READ. */
+    uint64_t lease_id = 0U;
+
+    if (!monitor_authorize_object(
+            object_id, INFINOS_MONITOR_MAX_LEASE_TICKS, &lease_id)) {
+        command_puts(graphical, "cat: Monitor authorization denied\n");
+        return 1;
+    }
+
+    /* READ requires a NUL-terminated path in the staging buffer. */
+    for (size_t i = 0; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    FILESYSTEM_CONTROL_STAGING[path_length] = '\0';
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_READ);
+    microkit_mr_set(2, lease_id);
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++)
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_words[i]);
+
+    response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(1) != file_size) {
+        command_puts(graphical, "cat: authorized read failed\n");
+        return 1;
+    }
+
+    /* Print exactly the returned bytes; file data need not be NUL-terminated. */
+    for (size_t i = 0; i < file_size; i++)
+        command_putc(graphical, (char)FILESYSTEM_CONTROL_STAGING[i]);
+
+    if (file_size == 0U ||
+        FILESYSTEM_CONTROL_STAGING[file_size - 1U] != '\n')
+        command_putc(graphical, '\n');
+
+    return 1;
+}
+
+static int command_filesystem_dispatch(
+    const char *input, int graphical)
+{
+    char command[16];
+    char path[INFINFS_PATH_MAX];
+    const char *cursor = input;
+    size_t command_length = 0U;
+
+    while (*cursor == ' ' || *cursor == '\t')
+        cursor++;
+
+    while (cursor[command_length] != '\0' &&
+           cursor[command_length] != ' ' &&
+           cursor[command_length] != '\t') {
+        if (command_length + 1U >= sizeof(command))
+            return 0;
+        command[command_length] = cursor[command_length];
+        command_length++;
+    }
+
+    if (command_length == 0U)
+        return 0;
+
+    command[command_length] = '\0';
+    cursor += command_length;
+
+    int is_ls = command_matches(command, "ls");
+    int is_mkdir = command_matches(command, "mkdir");
+    int is_rmdir = command_matches(command, "rmdir");
+    int is_touch = command_matches(command, "touch");
+    int is_rm = command_matches(command, "rm");
+    int is_write = command_matches(command, "write");
+    int is_cat = command_matches(command, "cat");
+
+    if (!is_ls && !is_mkdir && !is_rmdir && !is_touch &&
+        !is_rm && !is_write && !is_cat)
+        return 0;
+
+    while (*cursor == ' ' || *cursor == '\t')
+        cursor++;
+
+    if (is_ls && *cursor == '\0')
+        return command_fs_list("/", graphical);
+
+    size_t path_length = 0U;
+    while (cursor[path_length] != '\0' &&
+           cursor[path_length] != ' ' &&
+           cursor[path_length] != '\t') {
+        if (path_length + 1U >= sizeof(path)) {
+            command_puts(graphical, "Path too long\n");
+            return 1;
+        }
+        path[path_length] = cursor[path_length];
+        path_length++;
+    }
+
+    if (path_length == 0U) {
+        command_puts(graphical, "Usage: ");
+        command_puts(graphical, command);
+        command_puts(graphical, is_ls ? " [path]\n" : " /path\n");
+        return 1;
+    }
+
+    path[path_length] = '\0';
+    cursor += path_length;
+
+    while (*cursor == ' ' || *cursor == '\t')
+        cursor++;
+
+    if (is_write) {
+        if (*cursor != '"') {
+            command_puts(graphical,
+                "Usage: write /path \"text\"\n");
+            return 1;
+        }
+
+        /* Keep the path at the start and append payload after it. */
+        for (size_t i = 0; i < path_length; i++)
+            FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+        cursor++;
+        size_t data_length = 0U;
+
+        while (*cursor != '\0' && *cursor != '"') {
+            if (data_length >= INFINFS_MAX_FILE_SIZE ||
+                data_length >= INFINFS_CONTROL_STAGING_SIZE - path_length) {
+                command_puts(graphical, "write: content too large\n");
+                return 1;
+            }
+
+            FILESYSTEM_CONTROL_STAGING[path_length + data_length] =
+                (uint8_t)*cursor;
+            data_length++;
+            cursor++;
+        }
+
+        if (*cursor != '"') {
+            command_puts(graphical, "write: missing closing quote\n");
+            return 1;
+        }
+
+        cursor++;
+
+        while (*cursor == ' ' || *cursor == '\t')
+            cursor++;
+
+        if (*cursor != '\0') {
+            command_puts(graphical, "write: unexpected trailing text\n");
+            return 1;
+        }
+
+        return command_fs_write_buffer(
+            path_length, data_length, graphical);
+    }
+
+    if (*cursor != '\0') {
+        command_puts(graphical, "Too many arguments\n");
+        return 1;
+    }
+
+    if (is_cat)
+        return command_fs_cat(path, graphical);
+
+    if (is_ls)
+        return command_fs_list(path, graphical);
+
+    if (is_mkdir)
+        return command_fs_path_operation(
+            "mkdir", INFINFS_OP_MKDIR, path, graphical);
+
+    if (is_rmdir)
+        return command_fs_path_operation(
+            "rmdir", INFINFS_OP_RMDIR, path, graphical);
+
+    if (is_touch)
+        return command_fs_path_operation(
+            "touch", INFINFS_OP_CREATE, path, graphical);
+
+    return command_fs_path_operation(
+        "rm", INFINFS_OP_REMOVE, path, graphical);
+}
+
+static int command_filesystem_dispatch(
+    const char *input, int graphical);
+
 static void command_dispatch(const char *input, int graphical)
 {
+    if (command_filesystem_dispatch(input, graphical))
+        return;
+
     if (command_matches(input, "help")) {
         command_puts(graphical,
             "Commands: help ps mem storage sysinfo version clear "
-            "uptime shutdown reboot exit\n");
+            "uptime shutdown reboot exit ls mkdir rmdir touch rm write cat\n");
     } else if (command_matches(input, "ps")) {
         command_puts(graphical,
             "INFINOS PROTECTION DOMAINS\n"
@@ -2282,8 +2744,13 @@ static void console_key(uint16_t code, uint32_t value)
         [53]='?',[57]=' '
     };
 
-    if (code == 42U || code == 54U) {
-        console_shift = (value != 0U);
+    if (code == 42U) {
+        console_left_shift = (value != 0U);
+        return;
+    }
+
+    if (code == 54U) {
+        console_right_shift = (value != 0U);
         return;
     }
 
@@ -2318,9 +2785,11 @@ static void console_key(uint16_t code, uint32_t value)
     if (code < sizeof(normal)) {
         int is_letter =
             normal[code] >= 'a' && normal[code] <= 'z';
+        int shift_pressed =
+            console_left_shift || console_right_shift;
         int use_shift = is_letter
-            ? (console_shift ^ console_caps)
-            : console_shift;
+            ? (shift_pressed ^ console_caps)
+            : shift_pressed;
 
         ch = (unsigned char)(
             use_shift ? shifted[code] : normal[code]
@@ -2404,7 +2873,7 @@ static void virtio_keyboard_irq(void)
                     (queue + VKBD_EVENT_OFFSET + id * 8U);
 
                 if (event->type == VKBD_EVENT_KEY &&
-                    (event->value == 1U || event->value == 2U)) {
+                    event->value <= 2U) {
                     console_key(event->code, event->value);
                     uart_puts("INFINOS|KEY: code=");
                     uart_put_u64(event->code);
@@ -2575,14 +3044,52 @@ static int test_infinfs_storage(void)
 
 static int test_infinfs(void)
 {
-    static const char path[] = "/infinfs-test";
+    static const char path[] = "/infinfs-selftest.tmp";
     static const uint8_t payload[] = "InfinFS authorized read";
     const size_t path_length = sizeof(path) - 1U;
     const size_t payload_size = sizeof(payload) - 1U;
 
     microkit_dbg_puts("INFINOS|INFINFS_TEST: starting\n");
 
-    /* Create the filesystem node. */
+    /*
+     * Never overwrite an existing file. Check whether the dedicated
+     * self-test path is already present before attempting CREATE.
+     */
+    for (size_t i = 0; i < path_length; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_length);
+
+    microkit_msginfo preflight = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(preflight) != 0 ||
+        microkit_msginfo_get_count(preflight) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS) {
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: FAIL: preflight lookup IPC\n");
+        return 0;
+    }
+
+    uint32_t preflight_status = (uint32_t)microkit_mr_get(0);
+
+    if (preflight_status == INFINFS_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: SKIP: test file already exists\n");
+        return 2;
+    }
+
+    if (preflight_status != INFINFS_STATUS_NOT_FOUND) {
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: FAIL: preflight lookup status\n");
+        return 0;
+    }
+
+    /* Create the filesystem node only after confirming it is absent. */
     if (!infinfs_path_request(INFINFS_OP_CREATE, path)) {
         microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL: create\n");
         return 0;
@@ -2695,8 +3202,30 @@ static int test_infinfs(void)
 
 void init(void)
 {
+    int ipc_ok;
+    int object_store_ok;
+    int storage_ok;
+    int filesystem_ok = 0;
+    int task_queue_ok = 0;
+    int task_dag_ok = 0;
+
+    ipc_tests_passed = 0U;
+    ipc_tests_failed = 0U;
+
     microkit_dbg_puts("INFINOS|CONTROL: started\n");
 
+    /* Platform interfaces must be available before diagnostics. */
+    uart_init();
+    uart_puts("\r\n--- FW_CFG diagnostic ---\r\n");
+    if (fwcfg_probe()) {
+        fwcfg_ramfb_directory_probe();
+    }
+    uart_puts("--- End FW_CFG diagnostic ---\r\n");
+
+    virtio_keyboard_init();
+    uart_puts("\r\nINFINOS: startup diagnostics\r\n");
+
+    /* Independent IPC protocol checks: always run all seven. */
     CHECK_IPC("valid request",
               INFINOS_MSG_TASK, 3,
               INFINOS_PROTOCOL_VERSION,
@@ -2739,44 +3268,74 @@ void init(void)
               INFINOS_TASK_ECHO, 43,
               INFINOS_STATUS_INVALID);
 
-    if (test_object_store()) {
+    ipc_ok = ipc_tests_failed == 0U && ipc_tests_passed == 7U;
+
+    if (ipc_ok) {
+        microkit_dbg_puts("INFINOS|IPC_TEST: PASS: 7 checks\n");
+    } else {
+        microkit_dbg_puts("INFINOS|IPC_TEST: DEGRADED\n");
+    }
+
+    /* Object Store and Monitor establish the task-test prerequisites. */
+    object_store_ok = test_object_store();
+
+    if (object_store_ok) {
         microkit_dbg_puts(
             "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
     } else {
-        microkit_dbg_puts(
-            "INFINOS|OBJECT_STORE_TEST: FAIL: publish/get round-trip\n");
-        return;
+        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL\n");
     }
 
-    if (!test_infinfs_storage()) {
+    /* Storage initialization is independent of the task subsystem. */
+    storage_ok = test_infinfs_storage();
+
+    if (!storage_ok) {
         microkit_dbg_puts("INFINOS|STORAGE_TEST: FAIL\n");
-        return;
     }
 
-    if (!test_infinfs()) {
-        microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL\n");
-        return;
-    }
-
-    microkit_dbg_puts("INFINOS|CONTROL: entering task queue test\n");
-    if (!test_task_queue_ipc()) {
-        microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL\n");
-        return;
-    }
-
-    if (!test_task_dag_ipc()) {
-        microkit_dbg_puts("INFINOS|TASK_DAG_IPC_TEST: FAIL\n");
-        return;
-    }
-
-    if (ipc_tests_passed == 7U) {
-        microkit_dbg_puts("INFINOS|IPC_TEST: PASS: 7 checks\n");
+    /* Filesystem integration requires successful storage initialization. */
+    if (storage_ok) {
+        filesystem_ok = test_infinfs();
+        if (filesystem_ok == 0) {
+            microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL\n");
+        } else if (filesystem_ok == 2) {
+            microkit_dbg_puts("INFINOS|INFINFS_TEST: SKIP\n");
+        }
     } else {
-        microkit_dbg_puts("INFINOS|IPC_TEST: FAIL: check count\n");
-        return;
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: SKIP: storage unavailable\n");
     }
 
-    uart_init();
+    /* Task tests require a valid published object. */
+    if (object_store_ok) {
+        microkit_dbg_puts(
+            "INFINOS|CONTROL: entering task queue test\n");
+
+        task_queue_ok = test_task_queue_ipc();
+
+        if (!task_queue_ok) {
+            microkit_dbg_puts("INFINOS|TASK_QUEUE_IPC_TEST: FAIL\n");
+        }
+
+        /* Avoid running DAG tests on potentially damaged task state. */
+        if (task_queue_ok) {
+            task_dag_ok = test_task_dag_ipc();
+            if (!task_dag_ok) {
+                microkit_dbg_puts("INFINOS|TASK_DAG_IPC_TEST: FAIL\n");
+            }
+        } else {
+            microkit_dbg_puts(
+                "INFINOS|TASK_DAG_IPC_TEST: SKIP: task queue failed\n");
+        }
+    } else {
+        microkit_dbg_puts(
+            "INFINOS|TASK_QUEUE_IPC_TEST: SKIP: object store failed\n");
+        microkit_dbg_puts(
+            "INFINOS|TASK_DAG_IPC_TEST: SKIP: object store failed\n");
+    }
+
+    int all_ok = ipc_ok && object_store_ok && storage_ok &&
+                 filesystem_ok && task_queue_ok && task_dag_ok;
 
     uart_puts("\033[2J\033[H");
     uart_puts("\r\n");
@@ -2792,24 +3351,58 @@ void init(void)
     uart_puts("  FRAMEWORK     Microkit 2.4.0\r\n");
     uart_puts("\r\n");
 
-    uart_puts("\r\n");
-    uart_puts("  [OK] Control IPC tests\r\n");
-    uart_puts("  [OK] Object Store round-trip\r\n");
-    uart_puts("  [OK] Task Queue tests\r\n");
-    uart_puts("  [OK] Task DAG tests\r\n");
+    uart_puts(ipc_ok ?
+        "  [OK] IPC protocol tests\r\n" :
+        "  [FAIL] IPC protocol tests\r\n");
+
+    uart_puts(object_store_ok ?
+        "  [OK] Object Store and Monitor\r\n" :
+        "  [FAIL] Object Store and Monitor\r\n");
+
+    uart_puts(storage_ok ?
+        "  [OK] Storage initialization\r\n" :
+        "  [FAIL] Storage initialization\r\n");
+
+    if (storage_ok) {
+        uart_puts(filesystem_ok ?
+            "  [OK] Filesystem integration\r\n" :
+            "  [FAIL] Filesystem integration\r\n");
+    } else {
+        uart_puts("  [SKIP] Filesystem integration\r\n");
+    }
+
+    if (object_store_ok) {
+        uart_puts(task_queue_ok ?
+            "  [OK] Task Queue tests\r\n" :
+            "  [FAIL] Task Queue tests\r\n");
+
+        if (task_queue_ok) {
+            uart_puts(task_dag_ok ?
+                "  [OK] Task DAG tests\r\n" :
+                "  [FAIL] Task DAG tests\r\n");
+        } else {
+            uart_puts("  [SKIP] Task DAG tests\r\n");
+        }
+    } else {
+        uart_puts("  [SKIP] Task Queue tests\r\n");
+        uart_puts("  [SKIP] Task DAG tests\r\n");
+    }
+
     uart_puts("\r\n");
     uart_puts("  INFINOS|UART: ready\r\n");
-    uart_puts("\r\n");
-    uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
-    uart_puts("\r\ninfinos> ");
 
-    uart_puts("\r\n--- FW_CFG diagnostic ---\r\n");
-    if (fwcfg_probe()) {
-        fwcfg_ramfb_directory_probe();
+    if (all_ok) {
+        uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
+        microkit_dbg_puts("INFINOS|CONTROL: READY\n");
+    } else {
+        uart_puts(
+            "  InfinOS DEGRADED. Some services or tests failed.\r\n");
+        uart_puts(
+            "  Console remains available. Type 'help' for commands.\r\n");
+        microkit_dbg_puts("INFINOS|CONTROL: DEGRADED\n");
     }
-    uart_puts("--- End FW_CFG diagnostic ---\r\n");
-    uart_puts("infinos> ");
-    virtio_keyboard_init();
+
+    uart_puts("\r\ninfinos> ");
 }
 
 void notified(microkit_channel ch)

@@ -35,6 +35,15 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
         }
     }
 
+    for (uint32_t i = INFIN_DISK_OBJECT_STORE_START_SECTOR;
+         i < INFIN_DISK_OBJECT_STORE_END_SECTOR;
+         i++) {
+        if (!infinfs_disk_read(disk, i, sector) ||
+            !sector_is_zero(sector)) {
+            return 0;
+        }
+    }
+
     /*
      * Construct and write all 64 metadata records.
      * Four 128-byte records fit in each 512-byte sector.
@@ -72,14 +81,29 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
         }
     }
 
-    /* Initialize the allocation bitmap as entirely free. */
-    for (uint32_t i = 0U; i < INFINFS_DISK_SECTOR_SIZE; i++) {
-        sector[i] = 0U;
-    }
-
+    /*
+     * Initialize the allocation bitmap.
+     * Object-store sectors are permanently reserved.
+     */
     for (uint32_t s = 0U;
          s < INFINFS_DISK_BITMAP_SECTORS;
          s++) {
+
+        for (uint32_t i = 0U; i < INFINFS_DISK_SECTOR_SIZE; i++) {
+            sector[i] = 0U;
+        }
+
+        for (uint32_t i = 0U;
+             i < INFINFS_DISK_SECTOR_SIZE * 8U;
+             i++) {
+            uint32_t bit = s * INFINFS_DISK_SECTOR_SIZE * 8U + i;
+            uint32_t absolute_sector = INFINFS_DISK_DATA_START + bit;
+
+            if (absolute_sector >= INFIN_DISK_OBJECT_STORE_START_SECTOR &&
+                absolute_sector < INFIN_DISK_OBJECT_STORE_END_SECTOR) {
+                sector[i / 8U] |= (uint8_t)(1U << (i % 8U));
+            }
+        }
 
         if (!infinfs_disk_write(
                 disk, INFINFS_DISK_BITMAP_START + s, sector)) {
@@ -92,9 +116,16 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
      */
     infinfs_disk_superblock_init(&superblock);
 
-    if (!infinfs_disk_superblock_encode(&superblock, sector)) {
+    if (!infinfs_disk_superblock_encode(&superblock, sector) ||
+        !infinfs_disk_object_store_extension_encode(sector)) {
         return 0;
     }
+
+    uint32_t checksum = infinfs_disk_crc32(sector, 508U);
+    sector[508] = (uint8_t)(checksum & 0xFFU);
+    sector[509] = (uint8_t)((checksum >> 8) & 0xFFU);
+    sector[510] = (uint8_t)((checksum >> 16) & 0xFFU);
+    sector[511] = (uint8_t)((checksum >> 24) & 0xFFU);
 
     return infinfs_disk_write(
         disk, INFINFS_DISK_SUPERBLOCK_SECTOR, sector);

@@ -4,7 +4,7 @@
 #include "disk_formatter.h"
 #include "disk_mount.h"
 
-#define TEST_DISK_SECTORS INFINFS_DISK_DATA_START
+#define TEST_DISK_SECTORS INFINFS_DISK_TOTAL_SECTORS
 
 static uint8_t memory_disk[
     TEST_DISK_SECTORS * INFINFS_DISK_SECTOR_SIZE];
@@ -131,17 +131,41 @@ int main(void)
         infinfs_disk_superblock_decode(memory_disk, &(infinfs_disk_superblock_t){0}),
         "validate committed superblock");
 
-    int bitmap_zero = 1;
-    for (uint32_t i = INFINFS_DISK_BITMAP_START;
-         i < INFINFS_DISK_DATA_START;
-         i++) {
-        if (!sector_is_zero(i)) {
-            bitmap_zero = 0;
+    int bitmap_valid = 1;
+
+    for (uint32_t sector = INFINFS_DISK_DATA_START;
+         sector < INFINFS_DISK_DATA_START +
+                  INFINFS_DISK_DATA_SECTORS;
+         sector++) {
+
+        uint32_t bit = sector - INFINFS_DISK_DATA_START;
+        uint32_t byte_offset = bit / 8U;
+        uint32_t bitmap_sector =
+            INFINFS_DISK_BITMAP_START +
+            byte_offset / INFINFS_DISK_SECTOR_SIZE;
+        uint32_t bitmap_offset =
+            byte_offset % INFINFS_DISK_SECTOR_SIZE;
+
+        uint8_t value = memory_disk[
+            bitmap_sector * INFINFS_DISK_SECTOR_SIZE +
+            bitmap_offset];
+
+        int allocated =
+            (value & (uint8_t)(1U << (bit % 8U))) != 0U;
+
+        int expected =
+            sector >= INFIN_DISK_OBJECT_STORE_START_SECTOR &&
+            sector < INFIN_DISK_OBJECT_STORE_END_SECTOR;
+
+        if (allocated != expected) {
+            bitmap_valid = 0;
             break;
         }
     }
 
-    failures += !check(bitmap_zero, "bitmap initialized to zero");
+    failures += !check(
+        bitmap_valid,
+        "bitmap reserves object-store sectors only");
 
     failures += !check(
         infinfs_disk_mount(&disk) == INFINFS_OK,
@@ -159,6 +183,20 @@ int main(void)
     failures += !check(
         write_attempts == previous_attempts,
         "refusal performs no writes");
+
+    memset(memory_disk, 0, sizeof(memory_disk));
+    memory_disk[
+        INFIN_DISK_OBJECT_STORE_START_SECTOR *
+        INFINFS_DISK_SECTOR_SIZE] = 0xA5U;
+    write_attempts = 0U;
+
+    failures += !check(
+        !infinfs_disk_format_volume(&disk),
+        "refuse format when object-store region is nonzero");
+
+    failures += !check(
+        write_attempts == 0U,
+        "reserved-region refusal performs no writes");
 
     /*
      * Simulate an interrupted format. The superblock must

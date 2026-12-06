@@ -203,6 +203,35 @@ static int restore_name_valid(const char *name)
     return 1;
 }
 
+infinfs_status_t infinfs_snapshot(
+    infinfs_restore_node_t snapshot[INFINFS_MAX_NODES])
+{
+    if (snapshot == NULL) {
+        return INFINFS_INVALID;
+    }
+
+    memset(snapshot, 0,
+           sizeof(infinfs_restore_node_t) * INFINFS_MAX_NODES);
+
+    for (uint32_t i = 0U; i < INFINFS_MAX_NODES; i++) {
+        if (!nodes[i].used) {
+            continue;
+        }
+
+        snapshot[i].state = 1U;
+        snapshot[i].type = (uint32_t)nodes[i].type;
+        snapshot[i].parent = nodes[i].parent;
+        snapshot[i].size = (uint32_t)nodes[i].size;
+
+        memcpy(snapshot[i].name, nodes[i].name,
+               sizeof(snapshot[i].name));
+        memcpy(snapshot[i].object_id, nodes[i].object_id,
+               INFINFS_OBJECT_ID_SIZE);
+    }
+
+    return INFINFS_OK;
+}
+
 infinfs_status_t infinfs_restore(
     const infinfs_restore_node_t restored[INFINFS_MAX_NODES])
 {

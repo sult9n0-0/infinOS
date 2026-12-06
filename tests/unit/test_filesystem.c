@@ -84,6 +84,7 @@ int main(void)
     uint8_t object_id[INFINFS_OBJECT_ID_SIZE];
     uint64_t test_lease_id = 1U;
     infinfs_entry_t entries[8];
+    infinfs_restore_node_t snapshot[INFINFS_MAX_NODES];
     mock_store_t store = {0};
     infinfs_storage_backend_t backend = {
         .context = &store,
@@ -242,6 +243,32 @@ int main(void)
         memcmp(object_id, restored[2].object_id,
                INFINFS_OBJECT_ID_SIZE) == 0,
         "restore file metadata and object ID");
+
+    passed &= check(
+        infinfs_snapshot(snapshot) == INFINFS_OK,
+        "capture namespace snapshot");
+
+    passed &= check(
+        snapshot[0].state == 1U &&
+        snapshot[1].state == 1U &&
+        snapshot[2].state == 1U &&
+        snapshot[2].size == sizeof(content) &&
+        memcmp(snapshot[2].object_id, restored[2].object_id,
+               INFINFS_OBJECT_ID_SIZE) == 0,
+        "snapshot preserves directories and file metadata");
+
+    passed &= check(
+        infinfs_mkdir("/temporary") == INFINFS_OK &&
+        infinfs_restore(snapshot) == INFINFS_OK &&
+        infinfs_lookup("/temporary", object_id, &size) ==
+            INFINFS_NOT_FOUND &&
+        infinfs_lookup("/home/note", object_id, &size) ==
+            INFINFS_OK,
+        "restore snapshot rolls back namespace mutation");
+
+    passed &= check(
+        infinfs_snapshot(NULL) == INFINFS_INVALID,
+        "reject null snapshot destination");
 
     memcpy(invalid, restored, sizeof(invalid));
     invalid[3].state = 1U;

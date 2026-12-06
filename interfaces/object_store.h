@@ -15,14 +15,36 @@ typedef enum {
     INFINOS_OBJECT_INVALID = 1,
     INFINOS_OBJECT_NOT_FOUND = 2,
     INFINOS_OBJECT_CAPACITY = 3,
-    INFINOS_OBJECT_INTEGRITY_ERROR = 4
+    INFINOS_OBJECT_INTEGRITY_ERROR = 4,
+    INFINOS_OBJECT_IO_ERROR = 5
 } infinos_object_status_t;
+
+/*
+ * Persistent backend contract:
+ * persist() must durably commit the complete object before returning 0.
+ * load() returns 1 for an object, 0 for an empty slot, and -1 on error.
+ */
+typedef struct {
+    int (*persist)(const infinos_object_id_t object_id,
+                   const uint8_t *data,
+                   size_t size);
+
+    int (*load)(size_t slot,
+                infinos_object_id_t object_id,
+                uint8_t *data,
+                size_t capacity,
+                size_t *size);
+} infinos_object_store_persistence_t;
 
 /*
  * This API controls one private store instance.
  * Its backing slots and metadata are not exposed to callers.
  */
 void infinos_object_store_init(void);
+
+infinos_object_status_t
+infinos_object_store_init_persistent(
+    const infinos_object_store_persistence_t *persistence);
 
 infinos_object_status_t
 infinos_object_store_put(const void *data,

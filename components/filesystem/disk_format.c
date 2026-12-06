@@ -98,6 +98,39 @@ void infinfs_disk_superblock_init(
         fields, SUPERBLOCK_CHECKSUM_OFFSET);
 }
 
+int infinfs_disk_object_store_extension_encode(
+    uint8_t sector[INFINFS_DISK_SECTOR_SIZE])
+{
+    if (sector == 0) {
+        return 0;
+    }
+
+    put_u32_le(sector + 48U, INFINFS_DISK_EXTENSION_MAGIC);
+    put_u32_le(sector + 52U, INFINFS_DISK_EXTENSION_VERSION);
+    put_u32_le(sector + 56U, INFIN_DISK_OBJECT_STORE_START_SECTOR);
+    put_u32_le(sector + 60U, INFIN_DISK_OBJECT_STORE_SLOT_COUNT);
+    put_u32_le(sector + 64U, INFIN_DISK_OBJECT_STORE_SECTORS_PER_SLOT);
+    put_u32_le(sector + 68U, infinfs_disk_crc32(sector + 48U, 20U));
+
+    return 1;
+}
+
+int infinfs_disk_object_store_extension_validate(
+    const uint8_t sector[INFINFS_DISK_SECTOR_SIZE])
+{
+    if (sector == 0 ||
+        get_u32_le(sector + 48U) != INFINFS_DISK_EXTENSION_MAGIC ||
+        get_u32_le(sector + 52U) != INFINFS_DISK_EXTENSION_VERSION ||
+        get_u32_le(sector + 56U) != INFIN_DISK_OBJECT_STORE_START_SECTOR ||
+        get_u32_le(sector + 60U) != INFIN_DISK_OBJECT_STORE_SLOT_COUNT ||
+        get_u32_le(sector + 64U) != INFIN_DISK_OBJECT_STORE_SECTORS_PER_SLOT ||
+        get_u32_le(sector + 68U) != infinfs_disk_crc32(sector + 48U, 20U)) {
+        return 0;
+    }
+
+    return 1;
+}
+
 int infinfs_disk_superblock_encode(
     const infinfs_disk_superblock_t *sb,
     uint8_t sector[INFINFS_DISK_SECTOR_SIZE])

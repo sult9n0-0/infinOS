@@ -62,6 +62,9 @@ void infinfs_init(void);
 infinfs_status_t infinfs_restore(
     const infinfs_restore_node_t nodes[INFINFS_MAX_NODES]);
 
+infinfs_status_t infinfs_snapshot(
+    infinfs_restore_node_t nodes[INFINFS_MAX_NODES]);
+
 infinfs_status_t infinfs_mkdir(const char *path);
 infinfs_status_t infinfs_create(const char *path);
 infinfs_status_t infinfs_write(const char *path,

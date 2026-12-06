@@ -5,9 +5,98 @@
 #include "object_store.h"
 #include "object_store_protocol.h"
 #include "monitor_protocol.h"
+#include "storage_protocol.h"
+#include "disk_backend.h"
 
 #define CONTROL_STAGING_BUFFER \
     ((uint8_t *)(uintptr_t)INFINOS_OBJECT_STORE_STAGING_ADDRESS)
+
+
+#define OBJECT_STORE_STORAGE_STAGING \
+    ((uint8_t *)(uintptr_t)INFINOS_STORAGE_OBJECT_STORE_STAGING_ADDRESS)
+
+_Static_assert(
+    INFINOS_STORAGE_SECTOR_SIZE == 512U,
+    "Object-store backend requires 512-byte sectors");
+
+static infinos_object_store_persistence_t disk_persistence;
+static uint32_t object_store_init_state;
+static uint32_t object_store_init_failure_status;
+
+static int object_store_storage_transfer(
+    uint32_t operation,
+    uint64_t sector)
+{
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, operation);
+    microkit_mr_set(2, sector);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: storage IPC label failure\n");
+        return 0;
+    }
+
+    if (microkit_msginfo_get_count(response) !=
+        INFINOS_STORAGE_RESPONSE_WORDS) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: storage IPC count failure\n");
+        return 0;
+    }
+
+    if (microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: storage IPC status failure\n");
+        return 0;
+    }
+
+    if (microkit_mr_get(1) != INFINOS_STORAGE_SECTOR_SIZE) {
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: storage IPC size failure\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+static int object_store_storage_read(
+    uint64_t sector,
+    uint8_t buffer[512])
+{
+    if (buffer == NULL ||
+        !object_store_storage_transfer(
+            INFINOS_STORAGE_OP_READ_SECTOR, sector)) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < 512U; ++i) {
+        buffer[i] = OBJECT_STORE_STORAGE_STAGING[i];
+    }
+
+    return 0;
+}
+
+static int object_store_storage_write(
+    uint64_t sector,
+    const uint8_t buffer[512])
+{
+    if (buffer == NULL) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < 512U; ++i) {
+        OBJECT_STORE_STORAGE_STAGING[i] = buffer[i];
+    }
+
+    return object_store_storage_transfer(
+        INFINOS_STORAGE_OP_WRITE_SECTOR, sector) ? 0 : -1;
+}
 
 #define FILESYSTEM_STAGING_BUFFER \
     ((uint8_t *)(uintptr_t)INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_ADDRESS)
@@ -39,6 +128,67 @@ static microkit_msginfo respond(uint32_t status, uint32_t count)
 {
     microkit_mr_set(0, status);
     return microkit_msginfo_new(0, (seL4_Uint16)count);
+}
+
+static uint32_t object_store_protocol_status(
+    infinos_object_status_t status)
+{
+    switch (status) {
+    case INFINOS_OBJECT_OK:
+        return INFINOS_OBJECT_STORE_STATUS_OK;
+    case INFINOS_OBJECT_INVALID:
+        return INFINOS_OBJECT_STORE_STATUS_INVALID;
+    case INFINOS_OBJECT_NOT_FOUND:
+        return INFINOS_OBJECT_STORE_STATUS_NOT_FOUND;
+    case INFINOS_OBJECT_CAPACITY:
+        return INFINOS_OBJECT_STORE_STATUS_CAPACITY;
+    case INFINOS_OBJECT_INTEGRITY_ERROR:
+        return INFINOS_OBJECT_STORE_STATUS_INTEGRITY;
+    case INFINOS_OBJECT_IO_ERROR:
+    default:
+        return INFINOS_OBJECT_STORE_STATUS_IO;
+    }
+}
+
+static uint32_t object_store_ensure_persistent(void)
+{
+    if (object_store_init_state == 1U) {
+        return INFINOS_OBJECT_STORE_STATUS_OK;
+    }
+
+    if (object_store_init_state == 2U) {
+        return object_store_init_failure_status;
+    }
+
+    if (infinos_object_store_disk_backend_init(
+            object_store_storage_read,
+            object_store_storage_write,
+            INFINOS_OBJECT_STORE_DISK_START_SECTOR,
+            &disk_persistence) != 0) {
+        object_store_init_failure_status =
+            INFINOS_OBJECT_STORE_STATUS_IO;
+        object_store_init_state = 2U;
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: disk backend initialization failed\\n");
+        return object_store_init_failure_status;
+    }
+
+    infinos_object_status_t status =
+        infinos_object_store_init_persistent(&disk_persistence);
+
+    if (status != INFINOS_OBJECT_OK) {
+        object_store_init_failure_status =
+            object_store_protocol_status(status);
+        object_store_init_state = 2U;
+        microkit_dbg_puts(
+            "INFINOS|OBJECT_STORE: persistent recovery failed\\n");
+        return object_store_init_failure_status;
+    }
+
+    object_store_init_state = 1U;
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE: persistent recovery successful\\n");
+    return INFINOS_OBJECT_STORE_STATUS_OK;
 }
 
 static uint32_t monitor_validate(
@@ -107,6 +257,11 @@ microkit_msginfo protected(microkit_channel ch,
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
         }
 
+        uint32_t init_status = object_store_ensure_persistent();
+        if (init_status != INFINOS_OBJECT_STORE_STATUS_OK) {
+            return respond(init_status, 1);
+        }
+
         microkit_mr_set(0, INFINOS_OBJECT_STORE_STATUS_OK);
         microkit_mr_set(1, infinos_object_store_count());
         microkit_mr_set(2, INFINOS_OBJECT_STORE_MAX_OBJECTS);
@@ -137,12 +292,17 @@ microkit_msginfo protected(microkit_channel ch,
             return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
         }
 
+        uint32_t init_status = object_store_ensure_persistent();
+        if (init_status != INFINOS_OBJECT_STORE_STATUS_OK) {
+            return respond(init_status, 1);
+        }
+
         infinos_object_id_t object_id;
         infinos_object_status_t status = infinos_object_store_put(
             staging_buffer, size, object_id);
 
         if (status != INFINOS_OBJECT_OK) {
-            return respond((uint32_t)status, 1);
+            return respond(object_store_protocol_status(status), 1);
         }
 
         uint64_t words[INFINOS_OBJECT_STORE_ID_WORDS];
@@ -182,6 +342,12 @@ microkit_msginfo protected(microkit_channel ch,
             return respond(INFINOS_OBJECT_STORE_STATUS_DENIED, 1);
         }
 
+        uint32_t init_status = object_store_ensure_persistent();
+        if (init_status != INFINOS_OBJECT_STORE_STATUS_OK) {
+            microkit_dbg_puts("INFINOS|OBJECT_STORE: GET persistent init failed\n");
+            return respond(init_status, 1);
+        }
+
         const uint8_t *object_data = NULL;
         size_t object_size = 0;
 
@@ -189,8 +355,11 @@ microkit_msginfo protected(microkit_channel ch,
             object_id, &object_data, &object_size);
 
         if (status != INFINOS_OBJECT_OK) {
-            return respond((uint32_t)status, 1);
+            microkit_dbg_puts("INFINOS|OBJECT_STORE: GET object lookup failed\n");
+            return respond(object_store_protocol_status(status), 1);
         }
+
+        microkit_dbg_puts("INFINOS|OBJECT_STORE: GET object lookup successful\n");
 
         if (object_size > (ch == 0U
                 ? INFINOS_OBJECT_STORE_STAGING_SIZE
@@ -213,8 +382,11 @@ microkit_msginfo protected(microkit_channel ch,
 
 void init(void)
 {
-    infinos_object_store_init();
-    microkit_dbg_puts("INFINOS|OBJECT_STORE: passive service ready\n");
+    object_store_init_state = 0U;
+    object_store_init_failure_status = INFINOS_OBJECT_STORE_STATUS_IO;
+
+    microkit_dbg_puts(
+        "INFINOS|OBJECT_STORE: passive persistent service ready\\n");
 }
 
 void notified(microkit_channel ch __attribute__((unused)))

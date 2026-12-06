@@ -14,6 +14,77 @@ static int check(int condition, const char *name)
     return 1;
 }
 
+
+typedef struct {
+    infinos_object_id_t id;
+    uint8_t data[INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE];
+    size_t size;
+    int valid;
+} fake_object_t;
+
+static fake_object_t fake_objects[INFINOS_OBJECT_STORE_MAX_OBJECTS];
+static int fake_fail_persist;
+static int fake_fail_load;
+
+static int fake_persist(const infinos_object_id_t id,
+                        const uint8_t *data, size_t size)
+{
+    if (fake_fail_persist) {
+        return -1;
+    }
+
+    size_t slot;
+    for (slot = 0; slot < INFINOS_OBJECT_STORE_MAX_OBJECTS; ++slot) {
+        if (fake_objects[slot].valid &&
+            memcmp(fake_objects[slot].id, id, INFINOS_SHA256_DIGEST_SIZE) == 0) {
+            break;
+        }
+    }
+
+    if (slot == INFINOS_OBJECT_STORE_MAX_OBJECTS) {
+        for (slot = 0; slot < INFINOS_OBJECT_STORE_MAX_OBJECTS; ++slot) {
+            if (!fake_objects[slot].valid) {
+                break;
+            }
+        }
+    }
+
+    if (slot == INFINOS_OBJECT_STORE_MAX_OBJECTS) {
+        return -1;
+    }
+
+    memcpy(fake_objects[slot].id, id, INFINOS_SHA256_DIGEST_SIZE);
+    if (size != 0U) {
+        memcpy(fake_objects[slot].data, data, size);
+    }
+    fake_objects[slot].size = size;
+    fake_objects[slot].valid = 1;
+    return 0;
+}
+
+static int fake_load(size_t slot, infinos_object_id_t id,
+                     uint8_t *data, size_t capacity, size_t *size)
+{
+    if (fake_fail_load || slot >= INFINOS_OBJECT_STORE_MAX_OBJECTS) {
+        return -1;
+    }
+
+    if (!fake_objects[slot].valid) {
+        return 0;
+    }
+
+    if (fake_objects[slot].size > capacity) {
+        return -1;
+    }
+
+    memcpy(id, fake_objects[slot].id, INFINOS_SHA256_DIGEST_SIZE);
+    if (fake_objects[slot].size != 0U) {
+        memcpy(data, fake_objects[slot].data, fake_objects[slot].size);
+    }
+    *size = fake_objects[slot].size;
+    return 1;
+}
+
 int main(void)
 {
     int passed = 1;
@@ -140,6 +211,86 @@ int main(void)
         infinos_object_store_verify(id) == INFINOS_OBJECT_NOT_FOUND,
         "reinitialization clears published objects"
     );
+
+
+    /* Persistent backend recovery and failure tests. */
+    const infinos_object_store_persistence_t backend = {
+        .persist = fake_persist,
+        .load = fake_load
+    };
+
+    memset(fake_objects, 0, sizeof(fake_objects));
+    fake_fail_persist = 0;
+    fake_fail_load = 0;
+
+    passed &= check(
+        infinos_object_store_init_persistent(&backend) ==
+            INFINOS_OBJECT_OK,
+        "initialize persistent store"
+    );
+
+    passed &= check(
+        infinos_object_store_put(payload, sizeof(payload), id) ==
+            INFINOS_OBJECT_OK,
+        "persist object before publication"
+    );
+
+    /* Simulate reboot: RAM is reset, backend contents remain. */
+    passed &= check(
+        infinos_object_store_init_persistent(&backend) ==
+            INFINOS_OBJECT_OK &&
+        infinos_object_store_count() == 1 &&
+        infinos_object_store_get(id, &retrieved, &retrieved_size) ==
+            INFINOS_OBJECT_OK &&
+        retrieved_size == sizeof(payload) &&
+        memcmp(retrieved, payload, sizeof(payload)) == 0,
+        "recover object after reinitialization"
+    );
+
+    passed &= check(
+        infinos_object_store_verify(id) == INFINOS_OBJECT_OK,
+        "verify recovered object SHA-256"
+    );
+
+    fake_objects[0].data[0] ^= 0x01U;
+
+    passed &= check(
+        infinos_object_store_init_persistent(&backend) ==
+            INFINOS_OBJECT_INTEGRITY_ERROR,
+        "reject corrupted persistent object"
+    );
+
+    passed &= check(
+        infinos_object_store_put(payload, sizeof(payload), duplicate_id) ==
+            INFINOS_OBJECT_IO_ERROR,
+        "block writes after failed recovery"
+    );
+
+    memset(fake_objects, 0, sizeof(fake_objects));
+    fake_fail_persist = 1;
+
+    passed &= check(
+        infinos_object_store_init_persistent(&backend) ==
+            INFINOS_OBJECT_OK &&
+        infinos_object_store_put(payload, sizeof(payload), duplicate_id) ==
+            INFINOS_OBJECT_IO_ERROR &&
+        infinos_object_store_count() == 0,
+        "failed persistence does not publish object"
+    );
+
+    fake_fail_persist = 0;
+    fake_fail_load = 1;
+
+    passed &= check(
+        infinos_object_store_init_persistent(&backend) ==
+            INFINOS_OBJECT_IO_ERROR &&
+        infinos_object_store_put(payload, sizeof(payload), duplicate_id) ==
+            INFINOS_OBJECT_IO_ERROR,
+        "failed recovery blocks writes"
+    );
+
+    fake_fail_load = 0;
+    infinos_object_store_init();
 
     return passed ? 0 : 1;
 }

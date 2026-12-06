@@ -8,6 +8,8 @@
 #include "storage_protocol.h"
 #include "disk_format.h"
 #include "disk_io.h"
+#include "disk_mount.h"
+#include "disk_commit.h"
 
 #define FS_CONTROL_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_CONTROL_STAGING_ADDRESS)
@@ -84,6 +86,41 @@ static const infinfs_disk_io_t disk_io = {
     .read = storage_disk_read,
     .write = storage_disk_write
 };
+
+static int filesystem_disk_mounted;
+
+static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
+static infinfs_restore_node_t metadata_after[INFINFS_MAX_NODES];
+
+static infinfs_status_t filesystem_mutation_begin(void)
+{
+    if (!filesystem_disk_mounted) {
+        return INFINFS_OK;
+    }
+
+    return infinfs_snapshot(metadata_before);
+}
+
+static infinfs_status_t filesystem_mutation_finish(
+    infinfs_status_t status)
+{
+    if (status != INFINFS_OK || !filesystem_disk_mounted) {
+        return status;
+    }
+
+    if (infinfs_snapshot(metadata_after) != INFINFS_OK ||
+        infinfs_disk_commit(&disk_io, metadata_after) != INFINFS_OK) {
+        (void)infinfs_restore(metadata_before);
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: metadata commit failed; "
+            "namespace rolled back\\n");
+
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    return INFINFS_OK;
+}
 
 static int storage_smoke_test(void)
 {
@@ -252,7 +289,29 @@ static infinfs_status_t object_store_get(
     }
 
     uint32_t status = (uint32_t)microkit_mr_get(0);
+
     if (status != INFINOS_OBJECT_STORE_STATUS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: Object Store GET failed, status=");
+
+        switch (status) {
+        case INFINOS_OBJECT_STORE_STATUS_NOT_FOUND:
+            microkit_dbg_puts("NOT_FOUND\\n");
+            break;
+        case INFINOS_OBJECT_STORE_STATUS_INTEGRITY:
+            microkit_dbg_puts("INTEGRITY\\n");
+            break;
+        case INFINOS_OBJECT_STORE_STATUS_DENIED:
+            microkit_dbg_puts("DENIED\\n");
+            break;
+        case INFINOS_OBJECT_STORE_STATUS_IO:
+            microkit_dbg_puts("IO\\n");
+            break;
+        default:
+            microkit_dbg_puts("OTHER\\n");
+            break;
+        }
+
         return INFINFS_STORAGE_ERROR;
     }
 
@@ -372,6 +431,23 @@ void init(void)
 {
     infinfs_set_storage_backend(&storage_backend);
     infinfs_init();
+
+    infinfs_status_t mount_status = infinfs_disk_mount(&disk_io);
+    filesystem_disk_mounted = (mount_status == INFINFS_OK);
+
+    if (mount_status == INFINFS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: disk metadata recovered\n");
+    } else if (mount_status == INFINFS_INVALID) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: no valid disk volume; "
+            "using volatile filesystem\n");
+    } else {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: disk mount I/O failure; "
+            "using volatile filesystem\n");
+    }
+
     microkit_dbg_puts("INFINOS|FILESYSTEM: service ready\n");
 }
 
@@ -461,20 +537,23 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         if (operation == INFINFS_OP_LIST) {
             return handle_list(path);
         }
+        infinfs_status_t status = filesystem_mutation_begin();
+        if (status != INFINFS_OK) {
+            return respond(protocol_status(status), 0U);
+        }
+
         if (operation == INFINFS_OP_MKDIR) {
-            return respond(
-                protocol_status(infinfs_mkdir(path)), 0U);
+            status = infinfs_mkdir(path);
+        } else if (operation == INFINFS_OP_CREATE) {
+            status = infinfs_create(path);
+        } else if (operation == INFINFS_OP_REMOVE) {
+            status = infinfs_remove(path);
+        } else {
+            status = infinfs_rmdir(path);
         }
-        if (operation == INFINFS_OP_CREATE) {
-            return respond(
-                protocol_status(infinfs_create(path)), 0U);
-        }
-        if (operation == INFINFS_OP_REMOVE) {
-            return respond(
-                protocol_status(infinfs_remove(path)), 0U);
-        }
-        return respond(
-            protocol_status(infinfs_rmdir(path)), 0U);
+
+        status = filesystem_mutation_finish(status);
+        return respond(protocol_status(status), 0U);
     }
 
     if (operation == INFINFS_OP_WRITE) {
@@ -498,10 +577,19 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             return respond(INFINFS_STATUS_INVALID, 0U);
         }
 
-        infinfs_status_t status = infinfs_write(
+        infinfs_status_t status = filesystem_mutation_begin();
+        if (status != INFINFS_OK) {
+            return respond(protocol_status(status), 0U);
+        }
+
+        status = infinfs_write(
             path, FS_CONTROL_STAGING + path_length, data_length);
 
-        return respond(protocol_status(status), (uint32_t)data_length);
+        status = filesystem_mutation_finish(status);
+
+        return respond(
+            protocol_status(status),
+            status == INFINFS_OK ? (uint32_t)data_length : 0U);
     }
 
     return respond(INFINFS_STATUS_INVALID, 0U);

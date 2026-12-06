@@ -16,6 +16,9 @@ typedef struct {
 
 /* Private backing storage: only this implementation can name its fields. */
 static object_store_state_t object_store;
+static infinos_object_store_persistence_t persistence;
+static int persistence_enabled;
+static int persistence_failed;
 
 static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t size)
 {
@@ -53,11 +56,70 @@ static int find_object(const uint8_t *object_id)
 void infinos_object_store_init(void)
 {
     object_store.object_count = 0;
+    persistence_enabled = 0;
+    persistence_failed = 0;
 
     for (size_t i = 0; i < INFINOS_OBJECT_STORE_MAX_OBJECTS; ++i) {
         object_store.slots[i].size = 0;
         object_store.slots[i].published = 0;
     }
+}
+
+infinos_object_status_t
+infinos_object_store_init_persistent(
+    const infinos_object_store_persistence_t *backend)
+{
+    if (backend == NULL ||
+        backend->persist == NULL ||
+        backend->load == NULL) {
+        return INFINOS_OBJECT_INVALID;
+    }
+
+    infinos_object_store_init();
+    persistence = *backend;
+    persistence_enabled = 1;
+
+    for (size_t i = 0; i < INFINOS_OBJECT_STORE_MAX_OBJECTS; ++i) {
+        object_slot_t *slot = &object_store.slots[i];
+        size_t size = 0U;
+
+        int result = persistence.load(
+            i, slot->id, slot->data,
+            INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE, &size);
+
+        if (result == 0) {
+            continue;
+        }
+
+        if (result != 1) {
+            infinos_object_store_init();
+            persistence_failed = 1;
+            return INFINOS_OBJECT_IO_ERROR;
+        }
+
+        if (size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE ||
+            find_object(slot->id) >= 0) {
+            infinos_object_store_init();
+            persistence_failed = 1;
+            return INFINOS_OBJECT_INTEGRITY_ERROR;
+        }
+
+        uint8_t digest[INFINOS_SHA256_DIGEST_SIZE];
+        infinos_sha256(slot->data, size, digest);
+
+        if (!bytes_equal(digest, slot->id,
+                         INFINOS_SHA256_DIGEST_SIZE)) {
+            infinos_object_store_init();
+            persistence_failed = 1;
+            return INFINOS_OBJECT_INTEGRITY_ERROR;
+        }
+
+        slot->size = size;
+        slot->published = OBJECT_PUBLISHED;
+        object_store.object_count++;
+    }
+
+    return INFINOS_OBJECT_OK;
 }
 
 infinos_object_status_t
@@ -69,6 +131,10 @@ infinos_object_store_put(const void *data,
         (data == NULL && size != 0U) ||
         size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE) {
         return INFINOS_OBJECT_INVALID;
+    }
+
+    if (persistence_failed) {
+        return INFINOS_OBJECT_IO_ERROR;
     }
 
     uint8_t digest[INFINOS_SHA256_DIGEST_SIZE];
@@ -115,7 +181,13 @@ infinos_object_store_put(const void *data,
     bytes_copy(slot->id, digest, INFINOS_SHA256_DIGEST_SIZE);
     slot->size = size;
 
-    /* Publish only after the payload and metadata are initialized. */
+    if (persistence_enabled &&
+        persistence.persist(digest, slot->data, size) != 0) {
+        slot->size = 0U;
+        return INFINOS_OBJECT_IO_ERROR;
+    }
+
+    /* Publish only after durable persistence succeeds. */
     slot->published = OBJECT_PUBLISHED;
     object_store.object_count++;
 

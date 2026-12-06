@@ -37,7 +37,7 @@ all: $(BUILD_DIR)/loader.img
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/control.o: components/control/control.c interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h components/control/console_font.h | $(BUILD_DIR)
+$(BUILD_DIR)/control.o: components/control/control.c components/filesystem/filesystem.h interfaces/task_protocol.h interfaces/object_store_protocol.h interfaces/wasm_control_protocol.h interfaces/monitor_protocol.h interfaces/filesystem_protocol.h components/control/console_font.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/task_queue.o: components/worker/task_queue.c interfaces/task_queue.h | $(BUILD_DIR)
@@ -58,7 +58,7 @@ $(BUILD_DIR)/task_result.o: components/worker/task_result.c interfaces/task_resu
 $(BUILD_DIR)/worker.elf: $(BUILD_DIR)/worker.o $(BUILD_DIR)/task_queue.o $(BUILD_DIR)/task_dag.o $(BUILD_DIR)/task_result.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
-$(BUILD_DIR)/object_store_server.o: components/object_store/server.c interfaces/object_store.h interfaces/object_store_protocol.h interfaces/monitor_protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/object_store_server.o: components/object_store/server.c components/object_store/disk_backend.h interfaces/object_store.h interfaces/object_store_protocol.h interfaces/monitor_protocol.h interfaces/storage_protocol.h interfaces/disk_layout.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(BUILD_DIR)/object_store_core.o: components/object_store/object_store.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
@@ -67,7 +67,10 @@ $(BUILD_DIR)/object_store_core.o: components/object_store/object_store.c interfa
 $(BUILD_DIR)/sha256.o: components/object_store/sha256.c interfaces/sha256.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/object_store.elf: $(BUILD_DIR)/object_store_server.o $(BUILD_DIR)/object_store_core.o $(BUILD_DIR)/sha256.o
+$(BUILD_DIR)/object_store_disk_backend.o: components/object_store/disk_backend.c components/object_store/disk_backend.h components/filesystem/disk_format.h interfaces/object_store.h interfaces/disk_layout.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
+$(BUILD_DIR)/object_store.elf: $(BUILD_DIR)/object_store_server.o $(BUILD_DIR)/object_store_core.o $(BUILD_DIR)/sha256.o $(BUILD_DIR)/object_store_disk_backend.o $(BUILD_DIR)/filesystem_disk_format.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD_DIR)/storage_server.o: components/storage/server.c components/storage/virtio_blk.h | $(BUILD_DIR)
@@ -100,7 +103,10 @@ $(BUILD_DIR)/filesystem_disk_io.o: components/filesystem/disk_io.c components/fi
 $(BUILD_DIR)/filesystem_disk_mount.o: components/filesystem/disk_mount.c components/filesystem/disk_mount.h components/filesystem/disk_format.h components/filesystem/filesystem.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
 
-$(BUILD_DIR)/filesystem.elf: $(BUILD_DIR)/filesystem_server.o $(BUILD_DIR)/filesystem_core.o $(BUILD_DIR)/filesystem_string.o $(BUILD_DIR)/filesystem_disk_format.o $(BUILD_DIR)/filesystem_disk_bitmap.o $(BUILD_DIR)/filesystem_disk_io.o $(BUILD_DIR)/filesystem_disk_mount.o
+$(BUILD_DIR)/filesystem_disk_commit.o: components/filesystem/disk_commit.c components/filesystem/disk_commit.h components/filesystem/disk_io.h components/filesystem/filesystem.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Icomponents/filesystem $< -o $@
+
+$(BUILD_DIR)/filesystem.elf: $(BUILD_DIR)/filesystem_server.o $(BUILD_DIR)/filesystem_core.o $(BUILD_DIR)/filesystem_string.o $(BUILD_DIR)/filesystem_disk_format.o $(BUILD_DIR)/filesystem_disk_bitmap.o $(BUILD_DIR)/filesystem_disk_io.o $(BUILD_DIR)/filesystem_disk_mount.o $(BUILD_DIR)/filesystem_disk_commit.o
 	$(LD) $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD_DIR)/monitor.o: components/monitor/monitor.c | $(BUILD_DIR)
@@ -158,32 +164,39 @@ $(BUILD_DIR)/test_sha256: tests/unit/test_sha256.c components/object_store/sha25
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c tests/unit/test_sha256.c -o $@
 
 $(BUILD_DIR)/test_filesystem: tests/unit/test_filesystem.c components/filesystem/filesystem.c components/filesystem/filesystem.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem $^ -o $@
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem $^ -o $@
 
-$(BUILD_DIR)/test_filesystem_disk_format: tests/unit/test_filesystem_disk_format.c components/filesystem/disk_format.c components/filesystem/disk_format.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem components/filesystem/disk_format.c tests/unit/test_filesystem_disk_format.c -o $@
+$(BUILD_DIR)/test_filesystem_disk_format: tests/unit/test_filesystem_disk_format.c components/filesystem/disk_format.c components/filesystem/disk_format.h | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_format.c tests/unit/test_filesystem_disk_format.c -o $@
 
-$(BUILD_DIR)/test_filesystem_disk_bitmap: tests/unit/test_filesystem_disk_bitmap.c components/filesystem/disk_bitmap.c components/filesystem/disk_bitmap.h components/filesystem/disk_format.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem components/filesystem/disk_bitmap.c tests/unit/test_filesystem_disk_bitmap.c -o $@
+$(BUILD_DIR)/test_filesystem_disk_bitmap: tests/unit/test_filesystem_disk_bitmap.c components/filesystem/disk_bitmap.c components/filesystem/disk_bitmap.h components/filesystem/disk_format.h | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_bitmap.c tests/unit/test_filesystem_disk_bitmap.c -o $@
 
-$(BUILD_DIR)/test_filesystem_disk_io: tests/unit/test_filesystem_disk_io.c components/filesystem/disk_io.c components/filesystem/disk_io.h components/filesystem/disk_format.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem components/filesystem/disk_io.c tests/unit/test_filesystem_disk_io.c -o $@
+$(BUILD_DIR)/test_filesystem_disk_io: tests/unit/test_filesystem_disk_io.c components/filesystem/disk_io.c components/filesystem/disk_io.h components/filesystem/disk_format.h | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_io.c tests/unit/test_filesystem_disk_io.c -o $@
 
-$(BUILD_DIR)/test_filesystem_disk_formatter: tests/unit/test_filesystem_disk_formatter.c components/filesystem/disk_formatter.c components/filesystem/disk_io.c components/filesystem/disk_format.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem components/filesystem/disk_format.c components/filesystem/disk_io.c components/filesystem/disk_formatter.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c tests/unit/test_filesystem_disk_formatter.c -o $@
+$(BUILD_DIR)/test_filesystem_disk_formatter: tests/unit/test_filesystem_disk_formatter.c components/filesystem/disk_formatter.c components/filesystem/disk_io.c components/filesystem/disk_format.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_format.c components/filesystem/disk_io.c components/filesystem/disk_formatter.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c tests/unit/test_filesystem_disk_formatter.c -o $@
 
-$(BUILD_DIR)/test_filesystem_disk_mount: tests/unit/test_filesystem_disk_mount.c components/filesystem/disk_mount.c components/filesystem/disk_io.c components/filesystem/disk_format.c components/filesystem/filesystem.c components/filesystem/string.c components/filesystem/disk_mount.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Icomponents/filesystem components/filesystem/disk_format.c components/filesystem/disk_io.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c tests/unit/test_filesystem_disk_mount.c -o $@
+$(BUILD_DIR)/test_filesystem_disk_mount: tests/unit/test_filesystem_disk_mount.c components/filesystem/disk_mount.c components/filesystem/disk_io.c components/filesystem/disk_format.c components/filesystem/filesystem.c components/filesystem/string.c components/filesystem/disk_mount.h | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_format.c components/filesystem/disk_io.c components/filesystem/disk_mount.c components/filesystem/string.c components/filesystem/filesystem.c tests/unit/test_filesystem_disk_mount.c -o $@
+
+$(BUILD_DIR)/test_filesystem_disk_commit: tests/unit/test_filesystem_disk_commit.c components/filesystem/disk_commit.c components/filesystem/disk_mount.c components/filesystem/disk_io.c components/filesystem/disk_format.c components/filesystem/filesystem.c components/filesystem/string.c | $(BUILD_DIR) interfaces/disk_layout.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/filesystem components/filesystem/disk_format.c components/filesystem/disk_io.c components/filesystem/disk_mount.c components/filesystem/disk_commit.c components/filesystem/string.c components/filesystem/filesystem.c tests/unit/test_filesystem_disk_commit.c -o $@
+
+$(BUILD_DIR)/test_object_store_disk_backend: tests/unit/test_object_store_disk_backend.c components/object_store/disk_backend.c components/object_store/disk_backend.h components/filesystem/disk_format.c components/filesystem/disk_format.h interfaces/object_store.h interfaces/sha256.h interfaces/disk_layout.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/object_store -Icomponents/filesystem components/filesystem/disk_format.c components/object_store/disk_backend.c tests/unit/test_object_store_disk_backend.c -o $@
 
 $(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
 
-test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BUILD_DIR)/test_filesystem_disk_bitmap $(BUILD_DIR)/test_filesystem_disk_io $(BUILD_DIR)/test_filesystem_disk_mount $(BUILD_DIR)/test_filesystem_disk_formatter $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store test-security $(BUILD_DIR)/test_cache
+test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BUILD_DIR)/test_filesystem_disk_bitmap $(BUILD_DIR)/test_filesystem_disk_io $(BUILD_DIR)/test_filesystem_disk_mount $(BUILD_DIR)/test_filesystem_disk_commit $(BUILD_DIR)/test_filesystem_disk_formatter $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store $(BUILD_DIR)/test_object_store_disk_backend test-security $(BUILD_DIR)/test_cache interfaces/disk_layout.h
 	./$(BUILD_DIR)/test_filesystem
 	./$(BUILD_DIR)/test_filesystem_disk_format
 	./$(BUILD_DIR)/test_filesystem_disk_bitmap
 	./$(BUILD_DIR)/test_filesystem_disk_io
 	./$(BUILD_DIR)/test_filesystem_disk_mount
+	./$(BUILD_DIR)/test_filesystem_disk_commit
 	./$(BUILD_DIR)/test_filesystem_disk_formatter
 	./$(BUILD_DIR)/test_task_result
 	./$(BUILD_DIR)/test_cache
@@ -192,6 +205,7 @@ test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BU
 	./$(BUILD_DIR)/test_task_dag
 	./$(BUILD_DIR)/test_sha256
 	./$(BUILD_DIR)/test_object_store
+	./$(BUILD_DIR)/test_object_store_disk_backend
 
 
 test-security:
