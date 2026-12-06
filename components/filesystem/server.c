@@ -6,6 +6,8 @@
 #include "filesystem_protocol.h"
 #include "object_store_protocol.h"
 #include "storage_protocol.h"
+#include "disk_format.h"
+#include "disk_io.h"
 
 #define FS_CONTROL_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_CONTROL_STAGING_ADDRESS)
@@ -17,10 +19,14 @@
     ((uint8_t *)(uintptr_t)INFINOS_STORAGE_STAGING_ADDRESS)
 
 
-static int storage_read_sector(uint64_t sector)
+_Static_assert(
+    INFINOS_STORAGE_SECTOR_SIZE == INFINFS_DISK_SECTOR_SIZE,
+    "Storage and filesystem sector sizes must match");
+
+static int storage_transfer(uint32_t operation, uint32_t sector)
 {
     microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
-    microkit_mr_set(1, INFINOS_STORAGE_OP_READ_SECTOR);
+    microkit_mr_set(1, operation);
     microkit_mr_set(2, sector);
 
     microkit_msginfo response = microkit_ppcall(
@@ -29,33 +35,74 @@ static int storage_read_sector(uint64_t sector)
             INFINOS_STORAGE_MSG,
             INFINOS_STORAGE_REQUEST_WORDS));
 
-    if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) !=
-            INFINOS_STORAGE_RESPONSE_WORDS ||
-        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK ||
-        microkit_mr_get(1) != INFINOS_STORAGE_SECTOR_SIZE) {
+    return microkit_msginfo_get_label(response) == 0 &&
+           microkit_msginfo_get_count(response) ==
+               INFINOS_STORAGE_RESPONSE_WORDS &&
+           microkit_mr_get(0) == INFINOS_STORAGE_STATUS_OK &&
+           microkit_mr_get(1) == INFINOS_STORAGE_SECTOR_SIZE;
+}
+
+static int storage_disk_read(
+    void *context,
+    uint32_t sector,
+    uint8_t buffer[INFINFS_DISK_SECTOR_SIZE])
+{
+    (void)context;
+
+    if (buffer == NULL ||
+        !storage_transfer(INFINOS_STORAGE_OP_READ_SECTOR, sector)) {
         return 0;
+    }
+
+    for (uint32_t i = 0; i < INFINFS_DISK_SECTOR_SIZE; i++) {
+        buffer[i] = FS_STORAGE_STAGING[i];
     }
 
     return 1;
 }
 
+static int storage_disk_write(
+    void *context,
+    uint32_t sector,
+    const uint8_t buffer[INFINFS_DISK_SECTOR_SIZE])
+{
+    (void)context;
+
+    if (buffer == NULL) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < INFINFS_DISK_SECTOR_SIZE; i++) {
+        FS_STORAGE_STAGING[i] = buffer[i];
+    }
+
+    return storage_transfer(INFINOS_STORAGE_OP_WRITE_SECTOR, sector);
+}
+
+static const infinfs_disk_io_t disk_io = {
+    .context = NULL,
+    .read = storage_disk_read,
+    .write = storage_disk_write
+};
+
 static int storage_smoke_test(void)
 {
-    const uint64_t test_sector = 524287U;
+    const uint32_t test_sector = 524287U;
+    uint8_t sector[INFINFS_DISK_SECTOR_SIZE];
 
     microkit_dbg_puts(
         "INFINOS|STORAGE_TEST: checking persisted sector\n");
 
-    if (!storage_read_sector(test_sector)) {
+    if (!infinfs_disk_read(&disk_io, test_sector, sector)) {
         microkit_dbg_puts(
             "INFINOS|STORAGE_TEST: FAIL: persisted sector read\n");
         return 0;
     }
 
-    for (uint32_t i = 0; i < INFINOS_STORAGE_SECTOR_SIZE; i++) {
+    for (uint32_t i = 0; i < INFINFS_DISK_SECTOR_SIZE; i++) {
         uint8_t expected = (uint8_t)(i * 37U + 0x5AU);
-        if (FS_STORAGE_STAGING[i] != expected) {
+
+        if (sector[i] != expected) {
             microkit_dbg_puts(
                 "INFINOS|STORAGE_TEST: FAIL: persistence mismatch\n");
             return 0;

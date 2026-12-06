@@ -174,6 +174,169 @@ void infinfs_init(void)
     nodes[0].name[0] = '/';
 }
 
+static int restore_name_valid(const char *name)
+{
+    size_t length = 0U;
+
+    while (length <= INFINFS_NAME_MAX && name[length] != '\0') {
+        unsigned char c = (unsigned char)name[length];
+
+        if (c == '/' || c < 0x20U) {
+            return 0;
+        }
+
+        length++;
+    }
+
+    if (length == 0U || length > INFINFS_NAME_MAX ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
+
+    /* Require canonical zero-filled bytes after the terminator. */
+    for (size_t i = length + 1U; i <= INFINFS_NAME_MAX; i++) {
+        if (name[i] != '\0') {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+infinfs_status_t infinfs_restore(
+    const infinfs_restore_node_t restored[INFINFS_MAX_NODES])
+{
+    if (restored == NULL) {
+        return INFINFS_INVALID;
+    }
+
+    infinfs_node_t candidate[INFINFS_MAX_NODES];
+    memset(candidate, 0, sizeof(candidate));
+
+    /* Validate canonical root metadata. */
+    const infinfs_restore_node_t *root = &restored[0];
+
+    if (root->state != 1U ||
+        root->type != (uint32_t)INFINFS_DIRECTORY ||
+        root->parent != 0U ||
+        root->name[0] != '/' ||
+        root->name[1] != '\0' ||
+        root->size != 0U) {
+        return INFINFS_INVALID;
+    }
+
+    for (uint32_t j = 2U; j <= INFINFS_NAME_MAX; j++) {
+        if (root->name[j] != '\0') {
+            return INFINFS_INVALID;
+        }
+    }
+
+    for (uint32_t j = 0U; j < INFINFS_OBJECT_ID_SIZE; j++) {
+        if (root->object_id[j] != 0U) {
+            return INFINFS_INVALID;
+        }
+    }
+
+    candidate[0].used = 1;
+    candidate[0].type = INFINFS_DIRECTORY;
+    candidate[0].name[0] = '/';
+
+    for (uint32_t i = 1U; i < INFINFS_MAX_NODES; i++) {
+        const infinfs_restore_node_t *source = &restored[i];
+
+        if (source->state == 0U) {
+            continue;
+        }
+
+        if (source->state != 1U ||
+            (source->type != (uint32_t)INFINFS_DIRECTORY &&
+             source->type != (uint32_t)INFINFS_FILE) ||
+            source->parent >= INFINFS_MAX_NODES ||
+            source->parent == i ||
+            !restore_name_valid(source->name) ||
+            source->size > INFINFS_FILE_MAX) {
+            return INFINFS_INVALID;
+        }
+
+        if (source->type == (uint32_t)INFINFS_DIRECTORY) {
+            if (source->size != 0U) {
+                return INFINFS_INVALID;
+            }
+
+            for (uint32_t j = 0U;
+                 j < INFINFS_OBJECT_ID_SIZE; j++) {
+                if (source->object_id[j] != 0U) {
+                    return INFINFS_INVALID;
+                }
+            }
+        }
+
+        infinfs_node_t *destination = &candidate[i];
+
+        memcpy(destination->name, source->name,
+               strlen(source->name) + 1U);
+        destination->parent = source->parent;
+        destination->type = (infinfs_type_t)source->type;
+        destination->size = source->size;
+        memcpy(destination->object_id, source->object_id,
+               INFINFS_OBJECT_ID_SIZE);
+
+        uint8_t nonzero = 0U;
+        for (uint32_t j = 0U; j < INFINFS_OBJECT_ID_SIZE; j++) {
+            nonzero |= source->object_id[j];
+        }
+
+        if (source->type == (uint32_t)INFINFS_FILE &&
+            source->size != 0U && nonzero == 0U) {
+            return INFINFS_INVALID;
+        }
+
+        destination->has_object =
+            source->type == (uint32_t)INFINFS_FILE &&
+            nonzero != 0U;
+        destination->used = 1;
+    }
+
+    /* Validate parent directories, duplicate names, and reachability. */
+    for (uint32_t i = 1U; i < INFINFS_MAX_NODES; i++) {
+        if (!candidate[i].used) {
+            continue;
+        }
+
+        uint32_t parent = candidate[i].parent;
+
+        if (!candidate[parent].used ||
+            candidate[parent].type != INFINFS_DIRECTORY) {
+            return INFINFS_INVALID;
+        }
+
+        for (uint32_t j = 1U; j < i; j++) {
+            if (candidate[j].used &&
+                candidate[j].parent == parent &&
+                strcmp(candidate[j].name, candidate[i].name) == 0) {
+                return INFINFS_INVALID;
+            }
+        }
+
+        uint32_t current = i;
+        uint32_t depth = 0U;
+
+        while (current != 0U) {
+            if (depth++ >= INFINFS_MAX_NODES ||
+                !candidate[current].used) {
+                return INFINFS_INVALID;
+            }
+
+            current = candidate[current].parent;
+        }
+    }
+
+    /* Publish only after every node passes validation. */
+    memcpy(nodes, candidate, sizeof(candidate));
+
+    return INFINFS_OK;
+}
+
 infinfs_status_t infinfs_mkdir(const char *path)
 {
     return create_node(path, INFINFS_DIRECTORY);

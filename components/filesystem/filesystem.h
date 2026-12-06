@@ -35,6 +35,15 @@ typedef struct {
 } infinfs_entry_t;
 
 typedef struct {
+    uint32_t state;
+    uint32_t type;
+    uint32_t parent;
+    char name[INFINFS_NAME_MAX + 1U];
+    uint32_t size;
+    uint8_t object_id[INFINFS_OBJECT_ID_SIZE];
+} infinfs_restore_node_t;
+
+typedef struct {
     void *context;
     infinfs_status_t (*put)(
         void *context, const void *data, size_t size,
@@ -49,6 +58,9 @@ void infinfs_set_storage_backend(
     const infinfs_storage_backend_t *backend);
 
 void infinfs_init(void);
+
+infinfs_status_t infinfs_restore(
+    const infinfs_restore_node_t nodes[INFINFS_MAX_NODES]);
 
 infinfs_status_t infinfs_mkdir(const char *path);
 infinfs_status_t infinfs_create(const char *path);

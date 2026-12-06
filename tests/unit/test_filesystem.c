@@ -64,6 +64,17 @@ static infinfs_status_t mock_get(
     return INFINFS_OK;
 }
 
+static int restored_root_has_home(void)
+{
+    infinfs_entry_t entries[4];
+    size_t count = 0U;
+
+    return infinfs_list("/", entries, 4U, &count) == INFINFS_OK &&
+           count == 1U &&
+           strcmp(entries[0].name, "home") == 0 &&
+           entries[0].type == INFINFS_DIRECTORY;
+}
+
 int main(void)
 {
     int passed = 1;
@@ -194,7 +205,163 @@ int main(void)
         infinfs_create("/home/sub/deep/item") == INFINFS_OK,
         "create deeply nested paths");
 
-    printf("\nFilesystem tests: %s\n",
+    /* Read-only namespace restoration tests. */
+    infinfs_restore_node_t restored[INFINFS_MAX_NODES];
+    infinfs_restore_node_t invalid[INFINFS_MAX_NODES];
+
+    memset(restored, 0, sizeof(restored));
+
+    restored[0].state = 1U;
+    restored[0].type = INFINFS_DIRECTORY;
+    restored[0].parent = 0U;
+    restored[0].name[0] = '/';
+
+    restored[1].state = 1U;
+    restored[1].type = INFINFS_DIRECTORY;
+    restored[1].parent = 0U;
+    memcpy(restored[1].name, "home", sizeof("home"));
+
+    restored[2].state = 1U;
+    restored[2].type = INFINFS_FILE;
+    restored[2].parent = 1U;
+    memcpy(restored[2].name, "note", sizeof("note"));
+    restored[2].size = sizeof(content);
+    memset(restored[2].object_id, 0x5A, INFINFS_OBJECT_ID_SIZE);
+
+    passed &= check(
+        infinfs_restore(restored) == INFINFS_OK,
+        "restore valid nested namespace");
+
+    passed &= check(
+        restored_root_has_home(),
+        "restored root directory is accessible");
+
+    passed &= check(
+        infinfs_lookup("/home/note", object_id, &size) == INFINFS_OK &&
+        size == sizeof(content) &&
+        memcmp(object_id, restored[2].object_id,
+               INFINFS_OBJECT_ID_SIZE) == 0,
+        "restore file metadata and object ID");
+
+    memcpy(invalid, restored, sizeof(invalid));
+    invalid[3].state = 1U;
+    invalid[3].type = INFINFS_FILE;
+    invalid[3].parent = 1U;
+    memcpy(invalid[3].name, "note", sizeof("note"));
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject duplicate sibling names");
+
+    passed &= check(
+        restored_root_has_home(),
+        "failed restore preserves existing namespace");
+
+    memcpy(invalid, restored, sizeof(invalid));
+    invalid[3].state = 1U;
+    invalid[3].type = INFINFS_FILE;
+    invalid[3].parent = 2U;
+    memcpy(invalid[3].name, "child", sizeof("child"));
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject file used as parent");
+
+    memcpy(invalid, restored, sizeof(invalid));
+    invalid[3].state = 1U;
+    invalid[3].type = INFINFS_FILE;
+    invalid[3].parent = INFINFS_MAX_NODES;
+    memcpy(invalid[3].name, "orphan", sizeof("orphan"));
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject out-of-range parent");
+
+    memset(invalid, 0, sizeof(invalid));
+    invalid[0].state = 1U;
+    invalid[0].type = INFINFS_DIRECTORY;
+    invalid[0].name[0] = '/';
+
+    invalid[1].state = 1U;
+    invalid[1].type = INFINFS_DIRECTORY;
+    invalid[1].parent = 2U;
+    memcpy(invalid[1].name, "first", sizeof("first"));
+
+    invalid[2].state = 1U;
+    invalid[2].type = INFINFS_DIRECTORY;
+    invalid[2].parent = 1U;
+    memcpy(invalid[2].name, "second", sizeof("second"));
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject directory parent cycle");
+
+    memcpy(invalid, restored, sizeof(invalid));
+    invalid[3].state = 1U;
+    invalid[3].type = INFINFS_FILE;
+    invalid[3].parent = 1U;
+    memcpy(invalid[3].name, "bad/name", sizeof("bad/name"));
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject path separator in node name");
+
+    memcpy(invalid, restored, sizeof(invalid));
+    invalid[3].state = 1U;
+    invalid[3].type = INFINFS_FILE;
+    invalid[3].parent = 1U;
+    memcpy(invalid[3].name, "inconsistent", sizeof("inconsistent"));
+    invalid[3].size = 1U;
+
+    passed &= check(
+        infinfs_restore(invalid) == INFINFS_INVALID,
+        "reject non-empty file without object ID");
+
+    passed &= check(
+        restored_root_has_home(),
+        "invalid metadata never partially replaces namespace");
+
+    /* Fill every available node, including the final slot. */
+    memset(restored, 0, sizeof(restored));
+    restored[0].state = 1U;
+    restored[0].type = INFINFS_DIRECTORY;
+    restored[0].name[0] = '/';
+
+    for (uint32_t i = 1U; i < INFINFS_MAX_NODES; i++) {
+        restored[i].state = 1U;
+        restored[i].type = INFINFS_FILE;
+        restored[i].parent = 0U;
+        (void)snprintf(restored[i].name,
+                       sizeof(restored[i].name),
+                       "f%02u", (unsigned int)i);
+    }
+
+    passed &= check(
+        infinfs_restore(restored) == INFINFS_OK,
+        "restore all 64 node slots");
+
+    {
+        infinfs_entry_t all_entries[INFINFS_MAX_NODES - 1U];
+        size_t all_count = 0U;
+        int found_last = 0;
+
+        infinfs_status_t list_status = infinfs_list(
+            "/", all_entries, INFINFS_MAX_NODES - 1U, &all_count);
+
+        for (size_t i = 0U; i < all_count; i++) {
+            if (strcmp(all_entries[i].name, "f63") == 0) {
+                found_last = 1;
+            }
+        }
+
+        passed &= check(
+            list_status == INFINFS_OK &&
+            all_count == INFINFS_MAX_NODES - 1U &&
+            found_last,
+            "verify final restored node is accessible");
+    }
+
+    printf("\\nFilesystem tests: %s\\n",
            passed ? "PASS" : "FAIL");
     return passed ? 0 : 1;
 }
