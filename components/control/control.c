@@ -2013,6 +2013,7 @@ static size_t console_input_length;
 static char console_history[16][128];
 static size_t console_history_count;
 static size_t console_history_position;
+static int recovery_prompt_active;
 
 static int virtio_kbd_ready;
 
@@ -2096,6 +2097,47 @@ static void ramfb_console_ready_screen(void)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static void ramfb_recovery_screen(void)
+{
+    ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+
+    console_cursor_x = 16U;
+    console_cursor_y = 16U;
+
+    console_write_color("INFINOS - STORAGE RECOVERY\n", FB_CYAN);
+    console_write_color("WARNING: Storage recovery is required.\n",
+                        FB_WHITE);
+    console_write_color("Recovery startup has not modified the physical disk.\n\n",
+                        FB_WHITE);
+    console_write_color("P - Preserve data and continue with volatile storage\n",
+                        FB_GREEN);
+    console_write_color("\nNo disk formatting is available in this recovery mode.\n",
+                        FB_MUTED);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+
+static void recovery_preserve_data(void)
+{
+    if (!recovery_prompt_active) {
+        return;
+    }
+
+    recovery_prompt_active = 0;
+    console_input_length = 0U;
+    console_input[0] = '\0';
+    uart_input_length = 0U;
+    uart_input[0] = '\0';
+
+    microkit_dbg_puts(
+        "INFINOS|RECOVERY: PRESERVE_DATA: volatile storage selected\n");
+    uart_puts(
+        "\r\nPreserving physical disk. Using volatile filesystem only.\r\n");
+
+    ramfb_console_ready_screen();
+    uart_puts("infinos> ");
+}
 
 static volatile uint32_t *virtio_kbd_reg(uint32_t offset)
 {
@@ -2893,6 +2935,13 @@ static void console_key(uint16_t code, uint32_t value)
     if (value == 0U)
         return;
 
+    if (recovery_prompt_active) {
+        if (code == 25U && value == 1U) {
+            recovery_preserve_data();
+        }
+        return;
+    }
+
     /* Linux input-event codes: KEY_UP=103, KEY_DOWN=108. */
     if (code == 103U) {
         if (value == 1U && console_history_position > 0U) {
@@ -3178,6 +3227,34 @@ static int test_infinfs_storage(void)
     return 1;
 }
 
+static int query_infinfs_recovery(
+    uint32_t *state, uint32_t *mounted)
+{
+    if (state == 0 || mounted == 0) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_RECOVERY_STATUS);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, 2U));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINFS_RECOVERY_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(3) != INFINFS_RECOVERY_RESPONSE_WORDS) {
+        return 0;
+    }
+
+    *state = (uint32_t)microkit_mr_get(1);
+    *mounted = (uint32_t)microkit_mr_get(2);
+
+    return 1;
+}
+
 static int test_infinfs(void)
 {
     static const char path[] = "/infinfs-selftest.tmp";
@@ -3359,6 +3436,10 @@ void init(void)
     int ipc_ok;
     int object_store_ok;
     int storage_ok;
+    int recovery_status_ok;
+    int recovery_pending = 0;
+    uint32_t recovery_state = INFINFS_RECOVERY_UNAVAILABLE;
+    uint32_t recovery_mounted = 0U;
     int filesystem_ok = 0;
     int task_queue_ok = 0;
     int task_dag_ok = 0;
@@ -3436,11 +3517,33 @@ void init(void)
      */
     storage_ok = test_infinfs_storage();
 
+    recovery_status_ok = query_infinfs_recovery(
+        &recovery_state, &recovery_mounted);
+
+    if (recovery_status_ok) {
+        recovery_pending =
+            recovery_state == INFINFS_RECOVERY_CORRUPT ||
+            recovery_state == INFINFS_RECOVERY_IO_ERROR;
+
+        microkit_dbg_puts(
+            recovery_state == INFINFS_RECOVERY_CORRUPT
+                ? "INFINOS|RECOVERY: CORRUPT: disk preserved\n"
+                : recovery_state == INFINFS_RECOVERY_IO_ERROR
+                    ? "INFINOS|RECOVERY: IO_ERROR: disk preserved\n"
+                    : "INFINOS|RECOVERY: STATUS RECEIVED\n");
+    } else {
+        microkit_dbg_puts(
+            "INFINOS|RECOVERY: status query failed\n");
+    }
+
     if (!storage_ok) {
         microkit_dbg_puts("INFINOS|STORAGE_TEST: FAIL\n");
     }
 
-    if (storage_ok) {
+    if (!recovery_status_ok || recovery_pending) {
+        microkit_dbg_puts(
+            "INFINOS|INFINFS_TEST: SKIP: recovery pending\n");
+    } else if (storage_ok) {
         filesystem_ok = test_infinfs();
 
         if (filesystem_ok == 0) {
@@ -3453,17 +3556,19 @@ void init(void)
             "INFINOS|INFINFS_TEST: SKIP: storage unavailable\n");
     }
 
-    /*
-     * The filesystem must be initialized before persistent
-     * Object Store recovery is attempted.
-     */
-    object_store_ok = test_object_store();
-
-    if (object_store_ok) {
+    if (!recovery_status_ok || recovery_pending) {
+        object_store_ok = 0;
         microkit_dbg_puts(
-            "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
+            "INFINOS|OBJECT_STORE_TEST: SKIP: recovery pending\n");
     } else {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL\n");
+        object_store_ok = test_object_store();
+
+        if (object_store_ok) {
+            microkit_dbg_puts(
+                "INFINOS|OBJECT_STORE_TEST: PASS: publish/get round-trip\n");
+        } else {
+            microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL\n");
+        }
     }
 
     /* Task tests require a valid published object. */
@@ -3551,19 +3656,29 @@ void init(void)
     uart_puts("\r\n");
     uart_puts("  INFINOS|UART: ready\r\n");
 
-    if (all_ok) {
-        uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
-        microkit_dbg_puts("INFINOS|CONTROL: READY\n");
+    if (recovery_pending || !recovery_status_ok) {
+        recovery_prompt_active = 1;
+        uart_puts("  STORAGE RECOVERY REQUIRED.\r\n");
+        uart_puts(
+            "  Physical disk preserved. Press P to use volatile storage.\r\n");
+        microkit_dbg_puts("INFINOS|CONTROL: RECOVERY REQUIRED\n");
+        ramfb_recovery_screen();
+        uart_puts("\r\nPress P to preserve data and continue: ");
     } else {
-        uart_puts(
-            "  InfinOS DEGRADED. Some services or tests failed.\r\n");
-        uart_puts(
-            "  Console remains available. Type 'help' for commands.\r\n");
-        microkit_dbg_puts("INFINOS|CONTROL: DEGRADED\n");
-    }
+        if (all_ok) {
+            uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
+            microkit_dbg_puts("INFINOS|CONTROL: READY\n");
+        } else {
+            uart_puts(
+                "  InfinOS DEGRADED. Some services or tests failed.\r\n");
+            uart_puts(
+                "  Console remains available. Type 'help' for commands.\r\n");
+            microkit_dbg_puts("INFINOS|CONTROL: DEGRADED\n");
+        }
 
-    ramfb_console_ready_screen();
-    uart_puts("\r\ninfinos> ");
+        ramfb_console_ready_screen();
+        uart_puts("\r\ninfinos> ");
+    }
 }
 
 void notified(microkit_channel ch)
@@ -3580,6 +3695,13 @@ void notified(microkit_channel ch)
 
     while ((*uart_reg(UART_FR) & UART_FR_RXFE) == 0U) {
         char c = (char)(*uart_reg(UART_DR) & 0xFFU);
+
+        if (recovery_prompt_active) {
+            if (c == 'p' || c == 'P') {
+                recovery_preserve_data();
+            }
+            continue;
+        }
 
         if (c == '\r' || c == '\n') {
             uart_puts("\r\n");

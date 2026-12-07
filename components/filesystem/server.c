@@ -434,6 +434,8 @@ static int storage_device_info(uint64_t *capacity_sectors, int *ready)
 }
 
 static int filesystem_disk_mounted;
+static uint32_t filesystem_recovery_state =
+    INFINFS_RECOVERY_UNAVAILABLE;
 static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
 
 static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
@@ -852,6 +854,7 @@ void init(void)
 
     if (probe == INFINFS_DISK_PROBE_FORMATTED) {
         filesystem_disk_mounted = 1;
+        filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: healthy InfinOS volume recovered\n");
     } else if (probe == INFINFS_DISK_PROBE_BLANK_CANDIDATE) {
@@ -861,6 +864,7 @@ void init(void)
             "INFINOS|FILESYSTEM: formatting blank disk\n");
 
         if (!infinfs_disk_format_volume(&disk_io)) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
             microkit_dbg_puts(
                 "INFINOS|FILESYSTEM: automatic format failed\n");
         } else {
@@ -872,19 +876,23 @@ void init(void)
 
             if (mount_status == INFINFS_OK) {
                 filesystem_disk_mounted = 1;
+                filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
                 microkit_dbg_puts(
                     "INFINOS|FILESYSTEM: new volume mounted\n");
             } else {
+                filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
                 microkit_dbg_puts(
                     "INFINOS|FILESYSTEM: mount failed after format\n");
             }
         }
     } else if (probe == INFINFS_DISK_PROBE_CORRUPT) {
+        filesystem_recovery_state = INFINFS_RECOVERY_CORRUPT;
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: WARNING: disk is corrupt or incomplete\n");
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: disk NOT formatted; data preserved\n");
     } else {
+        filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: disk probe I/O failure\n");
         microkit_dbg_puts(
@@ -928,9 +936,27 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         return handle_filesystem_stats();
     }
 
+    if (operation == INFINFS_OP_RECOVERY_STATUS) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        microkit_mr_set(0, INFINFS_STATUS_OK);
+        microkit_mr_set(1, filesystem_recovery_state);
+        microkit_mr_set(2, filesystem_disk_mounted ? 1U : 0U);
+        microkit_mr_set(3, INFINFS_RECOVERY_RESPONSE_WORDS);
+
+        return microkit_msginfo_new(
+            0, INFINFS_RECOVERY_RESPONSE_WORDS);
+    }
+
     if (operation == INFINFS_OP_INIT) {
         if (count != INFINFS_INIT_REQUEST_WORDS) {
             return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+        if (filesystem_recovery_state == INFINFS_RECOVERY_CORRUPT ||
+            filesystem_recovery_state == INFINFS_RECOVERY_IO_ERROR) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
         }
         if (!storage_smoke_test()) {
             return respond(INFINFS_STATUS_DENIED, 0U);
