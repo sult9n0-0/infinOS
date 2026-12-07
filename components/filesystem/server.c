@@ -460,6 +460,8 @@ static int filesystem_disk_mounted;
 static uint32_t filesystem_recovery_state =
     INFINFS_RECOVERY_UNAVAILABLE;
 static int filesystem_disk_format_capable;
+static infinfs_disk_wipe_context_t filesystem_recovery_wipe;
+static int filesystem_recovery_transaction_active;
 static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
 
 static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
@@ -848,6 +850,8 @@ void init(void)
 
     filesystem_disk_mounted = 0;
     filesystem_disk_format_capable = 0;
+    filesystem_recovery_transaction_active = 0;
+    filesystem_recovery_wipe = (infinfs_disk_wipe_context_t){0};
 
     /*
      * Establish read-only protection before probing the physical disk.
@@ -1022,6 +1026,147 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 
         return microkit_msginfo_new(
             0, INFINFS_RECOVERY_RESPONSE_WORDS);
+    }
+
+    if (operation == INFINFS_OP_RECOVERY_BEGIN) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        if (!filesystem_disk_format_capable ||
+            filesystem_disk_mounted ||
+            filesystem_recovery_state != INFINFS_RECOVERY_CORRUPT ||
+            filesystem_recovery_transaction_active) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        if (!storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_FORMAT)) {
+            (void)storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        if (!infinfs_disk_wipe_begin(
+                &filesystem_recovery_wipe, &disk_io)) {
+            (void)storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        filesystem_recovery_transaction_active = 1;
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: incremental recovery started\n");
+
+        return respond(INFINFS_STATUS_OK, 0U);
+    }
+
+    if (operation == INFINFS_OP_RECOVERY_STEP) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        if (!filesystem_recovery_transaction_active ||
+            filesystem_recovery_state != INFINFS_RECOVERY_CORRUPT) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        infinfs_disk_wipe_result_t result =
+            infinfs_disk_wipe_step(&filesystem_recovery_wipe, 1U);
+
+        if (result == INFINFS_DISK_WIPE_ERROR) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+
+            if (storage_set_write_mode(
+                    INFINOS_STORAGE_WRITE_MODE_READ_ONLY)) {
+                filesystem_recovery_transaction_active = 0;
+            }
+
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        microkit_mr_set(0, INFINFS_STATUS_OK);
+        microkit_mr_set(1, filesystem_recovery_wipe.next_sector);
+        microkit_mr_set(2, filesystem_recovery_wipe.total_sectors);
+        microkit_mr_set(3, INFINFS_RECOVERY_PROGRESS_WORDS);
+
+        return microkit_msginfo_new(
+            0, INFINFS_RECOVERY_PROGRESS_WORDS);
+    }
+
+    if (operation == INFINFS_OP_RECOVERY_ABORT) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        if (!filesystem_recovery_transaction_active) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        if (!storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY)) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        filesystem_recovery_transaction_active = 0;
+        filesystem_recovery_wipe.active = 0U;
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: recovery transaction aborted; disk read-only\\n");
+
+        return respond(INFINFS_STATUS_OK, 0U);
+    }
+
+    if (operation == INFINFS_OP_RECOVERY_FINISH) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        if (!filesystem_recovery_transaction_active ||
+            filesystem_recovery_state != INFINFS_RECOVERY_CORRUPT ||
+            filesystem_recovery_wipe.next_sector <
+                filesystem_recovery_wipe.total_sectors) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        if (!infinfs_disk_wipe_finish(&filesystem_recovery_wipe)) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+
+            if (storage_set_write_mode(
+                    INFINOS_STORAGE_WRITE_MODE_READ_ONLY)) {
+                filesystem_recovery_transaction_active = 0;
+            }
+
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        infinfs_status_t mount_status = infinfs_disk_mount(&disk_io);
+
+        if (mount_status != INFINFS_OK ||
+            !storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_NORMAL)) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+
+            if (storage_set_write_mode(
+                    INFINOS_STORAGE_WRITE_MODE_READ_ONLY)) {
+                filesystem_recovery_transaction_active = 0;
+            }
+
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        filesystem_recovery_transaction_active = 0;
+        filesystem_disk_mounted = 1;
+        filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: incremental recovery completed\n");
+
+        return respond(INFINFS_STATUS_OK, 0U);
     }
 
     if (operation == INFINFS_OP_RECOVERY_FORMAT) {

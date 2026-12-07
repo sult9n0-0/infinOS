@@ -266,40 +266,106 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
  * erases every sector before creating a new filesystem. The caller must
  * obtain FORMAT write authorization before invoking it.
  */
-int infinfs_disk_wipe_and_format_volume(
+int infinfs_disk_wipe_begin(
+    infinfs_disk_wipe_context_t *wipe,
     const infinfs_disk_io_t *disk)
 {
-    const uint32_t batch_sectors = INFINFS_DISK_MAX_READ_SECTORS;
-
-    if (disk == 0 ||
+    if (wipe == 0 ||
+        disk == 0 ||
         disk->write_many == 0 ||
         disk->batch_buffer == 0) {
         return 0;
     }
 
-    const uint32_t batch_bytes =
-        batch_sectors * INFINFS_DISK_SECTOR_SIZE;
+    wipe->disk = disk;
+    wipe->next_sector = 0U;
+    wipe->total_sectors = INFINFS_DISK_TOTAL_SECTORS;
+    wipe->batch_sectors = INFINFS_DISK_WIPE_STEP_SECTORS;
+    wipe->active = 1U;
+
+    uint32_t batch_bytes =
+        wipe->batch_sectors * INFINFS_DISK_SECTOR_SIZE;
 
     for (uint32_t i = 0U; i < batch_bytes; i++) {
         disk->batch_buffer[i] = 0U;
     }
 
-    for (uint32_t first = 0U;
-         first < INFINFS_DISK_TOTAL_SECTORS;) {
-        uint32_t count = INFINFS_DISK_TOTAL_SECTORS - first;
+    return 1;
+}
 
-        if (count > batch_sectors) {
-            count = batch_sectors;
+infinfs_disk_wipe_result_t infinfs_disk_wipe_step(
+    infinfs_disk_wipe_context_t *wipe,
+    uint32_t max_batches)
+{
+    if (wipe == 0 ||
+        !wipe->active ||
+        wipe->disk == 0 ||
+        max_batches == 0U) {
+        return INFINFS_DISK_WIPE_ERROR;
+    }
+
+    for (uint32_t batch = 0U;
+         batch < max_batches &&
+         wipe->next_sector < wipe->total_sectors;
+         batch++) {
+        uint32_t remaining =
+            wipe->total_sectors - wipe->next_sector;
+        uint32_t count = remaining;
+
+        if (count > wipe->batch_sectors) {
+            count = wipe->batch_sectors;
         }
 
         if (!infinfs_disk_write_many(
-                disk, first, count, disk->batch_buffer)) {
-            return 0;
+                wipe->disk,
+                wipe->next_sector,
+                count,
+                wipe->disk->batch_buffer)) {
+            wipe->active = 0U;
+            return INFINFS_DISK_WIPE_ERROR;
         }
 
-        first += count;
+        wipe->next_sector += count;
     }
 
-    /* The disk is now blank; reuse the existing verified formatter. */
-    return infinfs_disk_format_volume(disk);
+    return wipe->next_sector >= wipe->total_sectors
+        ? INFINFS_DISK_WIPE_COMPLETE
+        : INFINFS_DISK_WIPE_MORE;
+}
+
+int infinfs_disk_wipe_finish(
+    infinfs_disk_wipe_context_t *wipe)
+{
+    if (wipe == 0 ||
+        !wipe->active ||
+        wipe->disk == 0 ||
+        wipe->next_sector < wipe->total_sectors) {
+        return 0;
+    }
+
+    int result = infinfs_disk_format_volume(wipe->disk);
+    wipe->active = 0U;
+    return result;
+}
+
+int infinfs_disk_wipe_and_format_volume(
+    const infinfs_disk_io_t *disk)
+{
+    infinfs_disk_wipe_context_t wipe;
+
+    if (!infinfs_disk_wipe_begin(&wipe, disk)) {
+        return 0;
+    }
+
+    infinfs_disk_wipe_result_t result;
+
+    do {
+        result = infinfs_disk_wipe_step(&wipe, 1U);
+    } while (result == INFINFS_DISK_WIPE_MORE);
+
+    if (result != INFINFS_DISK_WIPE_COMPLETE) {
+        return 0;
+    }
+
+    return infinfs_disk_wipe_finish(&wipe);
 }

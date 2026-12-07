@@ -377,6 +377,89 @@ int main(void)
 
     failed_write_sector = -1;
 
+    /*
+     * Exercise the incremental destructive-recovery wipe.
+     * The staging buffer must support the formatter's largest
+     * verification read, not merely one wipe batch.
+     */
+    static uint8_t wipe_staging[
+        INFINFS_DISK_MAX_READ_SECTORS * INFINFS_DISK_SECTOR_SIZE];
+
+    infinfs_disk_io_t wipe_disk = disk;
+    wipe_disk.batch_buffer = wipe_staging;
+
+    infinfs_disk_wipe_context_t wipe = {0};
+
+    memset(memory_disk, 0xA5, sizeof(memory_disk));
+    batch_write_attempts = 0U;
+
+    failures += !check(
+        infinfs_disk_wipe_begin(&wipe, &wipe_disk),
+        "incremental wipe begins with valid disk");
+
+    failures += !check(
+        batch_write_attempts == 0U,
+        "wipe begin performs no disk writes");
+
+    failures += !check(
+        !infinfs_disk_wipe_finish(&wipe),
+        "wipe finish rejects incomplete wipe");
+
+    failures += !check(
+        infinfs_disk_wipe_step(&wipe, 1U) ==
+            INFINFS_DISK_WIPE_MORE,
+        "first incremental wipe step reports more work");
+
+    failures += !check(
+        batch_write_attempts == 1U &&
+        wipe.next_sector == INFINFS_DISK_WIPE_STEP_SECTORS,
+        "one wipe step writes exactly one bounded batch");
+
+    failures += !check(
+        memory_disk[0] == 0U &&
+        memory_disk[
+            INFINFS_DISK_WIPE_STEP_SECTORS *
+            INFINFS_DISK_SECTOR_SIZE] == 0xA5U,
+        "wipe step clears only its assigned sector range");
+
+    infinfs_disk_wipe_result_t wipe_result =
+        INFINFS_DISK_WIPE_MORE;
+
+    while (wipe_result == INFINFS_DISK_WIPE_MORE) {
+        wipe_result = infinfs_disk_wipe_step(&wipe, 1U);
+    }
+
+    failures += !check(
+        wipe_result == INFINFS_DISK_WIPE_COMPLETE &&
+        wipe.next_sector == INFINFS_DISK_TOTAL_SECTORS,
+        "incremental wipe reaches the final sector");
+
+    failures += !check(
+        infinfs_disk_wipe_finish(&wipe),
+        "completed incremental wipe formats the volume");
+
+    failures += !check(
+        infinfs_disk_mount(&wipe_disk) == INFINFS_OK,
+        "mount volume after incremental wipe and format");
+
+    memset(memory_disk, 0xA5, sizeof(memory_disk));
+    failed_write_sector = 100;
+
+    failures += !check(
+        infinfs_disk_wipe_begin(&wipe, &wipe_disk),
+        "begin wipe before simulated write failure");
+
+    failures += !check(
+        infinfs_disk_wipe_step(&wipe, 1U) ==
+            INFINFS_DISK_WIPE_ERROR,
+        "incremental wipe reports batch write failure");
+
+    failures += !check(
+        !wipe.active,
+        "failed incremental wipe becomes inactive");
+
+    failed_write_sector = -1;
+
     printf("%s: disk formatter tests\n",
            failures == 0 ? "PASS" : "FAIL");
 

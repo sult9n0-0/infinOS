@@ -3336,21 +3336,112 @@ static int query_infinfs_recovery(
     return 1;
 }
 
-static int request_infinfs_recovery_format(void)
+static int recovery_protocol_call(
+    uint32_t operation, uint32_t expected_words)
 {
-    microkit_dbg_puts(
-        "INFINOS|RECOVERY: requesting destructive disk format\n");
-
     microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
-    microkit_mr_set(1, INFINFS_OP_RECOVERY_FORMAT);
+    microkit_mr_set(1, operation);
 
     microkit_msginfo response = microkit_ppcall(
         INFINFS_CONTROL_CHANNEL,
         microkit_msginfo_new(INFINFS_MSG, 2U));
 
     return microkit_msginfo_get_label(response) == 0 &&
-           microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+           microkit_msginfo_get_count(response) == expected_words &&
            microkit_mr_get(0) == INFINFS_STATUS_OK;
+}
+
+static void recovery_draw_progress(
+    uint32_t x, uint32_t y, uint32_t completed, uint32_t total)
+{
+    uint32_t percent = (uint32_t)(
+        ((uint64_t)completed * 100U) / total);
+
+    ramfb_draw_char_large(
+        x, y, (unsigned char)('0' + (percent / 100U)), FB_CYAN, FB_BG);
+    ramfb_draw_char_large(
+        x + CONSOLE_CHAR, y,
+        (unsigned char)('0' + ((percent / 10U) % 10U)), FB_CYAN, FB_BG);
+    ramfb_draw_char_large(
+        x + (2U * CONSOLE_CHAR), y,
+        (unsigned char)('0' + (percent % 10U)), FB_CYAN, FB_BG);
+    ramfb_draw_char_large(
+        x + (3U * CONSOLE_CHAR), y, '%', FB_CYAN, FB_BG);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int request_infinfs_recovery_format(void)
+{
+    uint32_t completed = 0U;
+    uint32_t total = 0U;
+    uint32_t previous = 0U;
+    uint32_t progress_x;
+    uint32_t progress_y;
+
+    microkit_dbg_puts(
+        "INFINOS|RECOVERY: starting incremental disk format\n");
+
+    if (!recovery_protocol_call(
+            INFINFS_OP_RECOVERY_BEGIN, INFINFS_RESPONSE_WORDS)) {
+        return 0;
+    }
+
+    console_write("Erasing disk: ");
+    progress_x = console_cursor_x;
+    progress_y = console_cursor_y;
+    recovery_draw_progress(progress_x, progress_y, 0U, 100U);
+
+    for (;;) {
+        microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+        microkit_mr_set(1, INFINFS_OP_RECOVERY_STEP);
+
+        microkit_msginfo response = microkit_ppcall(
+            INFINFS_CONTROL_CHANNEL,
+            microkit_msginfo_new(INFINFS_MSG, 2U));
+
+        if (microkit_msginfo_get_label(response) != 0 ||
+            microkit_msginfo_get_count(response) !=
+                INFINFS_RECOVERY_PROGRESS_WORDS ||
+            microkit_mr_get(0) != INFINFS_STATUS_OK ||
+            microkit_mr_get(3) != INFINFS_RECOVERY_PROGRESS_WORDS) {
+            (void)recovery_protocol_call(
+                INFINFS_OP_RECOVERY_ABORT, INFINFS_RESPONSE_WORDS);
+            return 0;
+        }
+
+        completed = (uint32_t)microkit_mr_get(1);
+        total = (uint32_t)microkit_mr_get(2);
+
+        if (total == 0U || completed > total ||
+            completed <= previous) {
+            (void)recovery_protocol_call(
+                INFINFS_OP_RECOVERY_ABORT, INFINFS_RESPONSE_WORDS);
+            return 0;
+        }
+
+        recovery_draw_progress(
+            progress_x, progress_y, completed, total);
+        previous = completed;
+
+        if (completed == total) {
+            break;
+        }
+    }
+
+    console_write("\n");
+
+    if (!recovery_protocol_call(
+            INFINFS_OP_RECOVERY_FINISH, INFINFS_RESPONSE_WORDS)) {
+        (void)recovery_protocol_call(
+            INFINFS_OP_RECOVERY_ABORT, INFINFS_RESPONSE_WORDS);
+        return 0;
+    }
+
+    microkit_dbg_puts(
+        "INFINOS|RECOVERY: incremental disk format complete\n");
+
+    return 1;
 }
 
 static int test_infinfs(void)
