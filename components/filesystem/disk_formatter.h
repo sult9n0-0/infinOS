@@ -25,4 +25,7 @@ infinfs_disk_probe_result_t infinfs_disk_probe(
  */
 int infinfs_disk_format_volume(const infinfs_disk_io_t *disk);
 
+int infinfs_disk_wipe_and_format_volume(
+    const infinfs_disk_io_t *disk);
+
 #endif

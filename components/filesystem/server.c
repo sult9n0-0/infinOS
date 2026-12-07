@@ -70,6 +70,29 @@ static int storage_transfer(uint32_t operation, uint32_t sector)
            microkit_mr_get(1) == INFINOS_STORAGE_SECTOR_SIZE;
 }
 
+/*
+ * Request disk write authorization from the Storage service.
+ * Only this InfinFS endpoint is permitted to change the mode.
+ */
+static int storage_set_write_mode(uint32_t mode)
+{
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_SET_WRITE_MODE);
+    microkit_mr_set(2, mode);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_REQUEST_WORDS));
+
+    return microkit_msginfo_get_label(response) == 0 &&
+           microkit_msginfo_get_count(response) ==
+               INFINOS_STORAGE_RESPONSE_WORDS &&
+           microkit_mr_get(0) == INFINOS_STORAGE_STATUS_OK &&
+           microkit_mr_get(1) == mode;
+}
+
 static int storage_disk_read(
     void *context,
     uint32_t sector,
@@ -436,6 +459,7 @@ static int storage_device_info(uint64_t *capacity_sectors, int *ready)
 static int filesystem_disk_mounted;
 static uint32_t filesystem_recovery_state =
     INFINFS_RECOVERY_UNAVAILABLE;
+static int filesystem_disk_format_capable;
 static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
 
 static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
@@ -823,6 +847,21 @@ void init(void)
     infinfs_init();
 
     filesystem_disk_mounted = 0;
+    filesystem_disk_format_capable = 0;
+
+    /*
+     * Establish read-only protection before probing the physical disk.
+     */
+    if (!storage_set_write_mode(
+            INFINOS_STORAGE_WRITE_MODE_READ_ONLY)) {
+        filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: could not establish read-only storage\n");
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: using volatile filesystem\n");
+        microkit_dbg_puts("INFINOS|FILESYSTEM: service ready\n");
+        return;
+    }
 
     microkit_dbg_puts("INFINOS|FILESYSTEM: querying storage device\n");
     if (!storage_device_info(&capacity_sectors, &device_ready) ||
@@ -844,6 +883,8 @@ void init(void)
         return;
     }
 
+    filesystem_disk_format_capable = 1;
+
     microkit_dbg_puts(
         "INFINOS|FILESYSTEM: starting disk probe\n");
 
@@ -853,36 +894,69 @@ void init(void)
         "INFINOS|FILESYSTEM: disk probe returned\n");
 
     if (probe == INFINFS_DISK_PROBE_FORMATTED) {
-        filesystem_disk_mounted = 1;
-        filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
-        microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: healthy InfinOS volume recovered\n");
+        /*
+         * Probe has successfully mounted and validated the existing
+         * filesystem. Only now authorize normal persistent writes.
+         */
+        if (storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_NORMAL)) {
+            filesystem_disk_mounted = 1;
+            filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: healthy InfinOS volume recovered\n");
+        } else {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: could not authorize normal writes\n");
+            (void)storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+        }
     } else if (probe == INFINFS_DISK_PROBE_BLANK_CANDIDATE) {
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: blank superblock; verifying disk\n");
-        microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: formatting blank disk\n");
 
-        if (!infinfs_disk_format_volume(&disk_io)) {
+        /*
+         * Permit filesystem writes only. Storage continues to deny
+         * Object Store writes throughout formatting.
+         */
+        if (!storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_FORMAT)) {
             filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
             microkit_dbg_puts(
-                "INFINOS|FILESYSTEM: automatic format failed\n");
+                "INFINOS|FILESYSTEM: format authorization failed\n");
         } else {
             microkit_dbg_puts(
-                "INFINOS|FILESYSTEM: format completed; mounting\n");
+                "INFINOS|FILESYSTEM: formatting blank disk\n");
 
-            infinfs_status_t mount_status =
-                infinfs_disk_mount(&disk_io);
-
-            if (mount_status == INFINFS_OK) {
-                filesystem_disk_mounted = 1;
-                filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
-                microkit_dbg_puts(
-                    "INFINOS|FILESYSTEM: new volume mounted\n");
-            } else {
+            if (!infinfs_disk_format_volume(&disk_io)) {
                 filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
                 microkit_dbg_puts(
-                    "INFINOS|FILESYSTEM: mount failed after format\n");
+                    "INFINOS|FILESYSTEM: automatic format failed\n");
+
+                (void)storage_set_write_mode(
+                    INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+            } else {
+                microkit_dbg_puts(
+                    "INFINOS|FILESYSTEM: format completed; mounting\n");
+
+                infinfs_status_t mount_status =
+                    infinfs_disk_mount(&disk_io);
+
+                if (mount_status == INFINFS_OK &&
+                    storage_set_write_mode(
+                        INFINOS_STORAGE_WRITE_MODE_NORMAL)) {
+                    filesystem_disk_mounted = 1;
+                    filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
+                    microkit_dbg_puts(
+                        "INFINOS|FILESYSTEM: new volume mounted\n");
+                } else {
+                    filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+                    microkit_dbg_puts(
+                        "INFINOS|FILESYSTEM: mount or write authorization failed\n");
+
+                    (void)storage_set_write_mode(
+                        INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+                }
             }
         }
     } else if (probe == INFINFS_DISK_PROBE_CORRUPT) {
@@ -948,6 +1022,59 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 
         return microkit_msginfo_new(
             0, INFINFS_RECOVERY_RESPONSE_WORDS);
+    }
+
+    if (operation == INFINFS_OP_RECOVERY_FORMAT) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        if (!filesystem_disk_format_capable ||
+            filesystem_disk_mounted ||
+            filesystem_recovery_state != INFINFS_RECOVERY_CORRUPT) {
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: destructive recovery format requested\n");
+
+        if (!storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_FORMAT)) {
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: recovery format authorization failed\n");
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        if (!infinfs_disk_wipe_and_format_volume(&disk_io)) {
+            (void)storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: destructive wipe or format failed\n");
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        infinfs_status_t mount_status = infinfs_disk_mount(&disk_io);
+
+        if (mount_status != INFINFS_OK ||
+            !storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_NORMAL)) {
+            (void)storage_set_write_mode(
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY);
+            filesystem_recovery_state = INFINFS_RECOVERY_IO_ERROR;
+            microkit_dbg_puts(
+                "INFINOS|FILESYSTEM: recovery mount or authorization failed\n");
+            return respond(INFINFS_STATUS_DENIED, 0U);
+        }
+
+        filesystem_disk_mounted = 1;
+        filesystem_recovery_state = INFINFS_RECOVERY_NORMAL;
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: destructive recovery completed\n");
+
+        return respond(INFINFS_STATUS_OK, 0U);
     }
 
     if (operation == INFINFS_OP_INIT) {

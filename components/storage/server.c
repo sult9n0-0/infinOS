@@ -10,6 +10,12 @@
 #define OBJECT_STORE_STORAGE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_STORAGE_OBJECT_STORE_STAGING_ADDRESS)
 
+/*
+ * Storage starts read-only. Only InfinFS may authorize disk writes.
+ */
+static uint32_t storage_write_mode =
+    INFINOS_STORAGE_WRITE_MODE_READ_ONLY;
+
 static microkit_msginfo respond(uint32_t status, uint32_t value)
 {
     microkit_mr_set(0, status);
@@ -21,6 +27,8 @@ void init(void)
 {
     microkit_dbg_puts(
         "INFINOS|STORAGE: service starting\n");
+
+    storage_write_mode = INFINOS_STORAGE_WRITE_MODE_READ_ONLY;
 
     virtio_blk_probe();
 }
@@ -42,6 +50,29 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
 
     if (version != INFINOS_STORAGE_PROTOCOL_VERSION) {
         return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+    }
+
+    /*
+     * Write authorization is controlled exclusively by InfinFS.
+     * Object Store cannot change the Storage write policy.
+     */
+    if (operation == INFINOS_STORAGE_OP_SET_WRITE_MODE) {
+        uint32_t requested_mode = (uint32_t)microkit_mr_get(2);
+
+        if (ch != INFINOS_STORAGE_ENDPOINT ||
+            request_words != INFINOS_STORAGE_REQUEST_WORDS ||
+            requested_mode > INFINOS_STORAGE_WRITE_MODE_NORMAL) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
+        storage_write_mode = requested_mode;
+
+        microkit_dbg_puts(
+            "INFINOS|STORAGE: write authorization mode changed\n");
+
+        return respond(
+            INFINOS_STORAGE_STATUS_OK,
+            storage_write_mode);
     }
 
     if (operation == INFINOS_STORAGE_OP_GET_INFO) {
@@ -89,6 +120,11 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
         }
 
+        if (storage_write_mode ==
+            INFINOS_STORAGE_WRITE_MODE_READ_ONLY) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
         uint32_t count = (uint32_t)microkit_mr_get(3);
         if (count == 0U ||
             count > INFINOS_STORAGE_MAX_WRITE_SECTORS) {
@@ -119,6 +155,14 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             return respond(INFINOS_STORAGE_STATUS_IO, 0U);
         }
     } else if (operation == INFINOS_STORAGE_OP_WRITE_SECTOR) {
+        if (storage_write_mode ==
+                INFINOS_STORAGE_WRITE_MODE_READ_ONLY ||
+            (ch == INFINOS_STORAGE_OBJECT_STORE_ENDPOINT &&
+             storage_write_mode !=
+                INFINOS_STORAGE_WRITE_MODE_NORMAL)) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
         if (virtio_blk_write_sector(sector, staging) != 0) {
             return respond(INFINOS_STORAGE_STATUS_IO, 0U);
         }

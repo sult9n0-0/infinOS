@@ -2014,6 +2014,9 @@ static char console_history[16][128];
 static size_t console_history_count;
 static size_t console_history_position;
 static int recovery_prompt_active;
+static int recovery_format_allowed;
+static int request_infinfs_recovery_format(void);
+static int recovery_format_armed;
 
 static int virtio_kbd_ready;
 
@@ -2107,16 +2110,32 @@ static void ramfb_recovery_screen(void)
     console_write_color("INFINOS - STORAGE RECOVERY\n", FB_CYAN);
     console_write_color("WARNING: Storage recovery is required.\n",
                         FB_WHITE);
-    console_write_color("Recovery startup has not modified the physical disk.\n\n",
-                        FB_WHITE);
-    console_write_color("P - Preserve data and continue with volatile storage\n",
-                        FB_GREEN);
-    console_write_color("\nNo disk formatting is available in this recovery mode.\n",
-                        FB_MUTED);
+    console_write_color(
+        "Recovery startup has not modified the physical disk.\n\n",
+        FB_WHITE);
+
+    console_write_color(
+        "P - Preserve data and continue with volatile storage\n",
+        FB_GREEN);
+
+    if (recovery_format_allowed) {
+        console_write_color(
+            "W - Start disk recovery (ERASES ALL DISK DATA)\n",
+            FB_CYAN);
+        console_write_color(
+            "\nFormatting requires a second confirmation.\n",
+            FB_MUTED);
+    } else {
+        console_write_color(
+            "Disk formatting is unavailable: disk state is not confirmed corrupt.\n",
+            FB_MUTED);
+        console_write_color(
+            "Only preserve mode is available.\n",
+            FB_GREEN);
+    }
 
     __asm__ volatile("dsb sy" ::: "memory");
 }
-
 
 static void recovery_preserve_data(void)
 {
@@ -2137,6 +2156,64 @@ static void recovery_preserve_data(void)
 
     ramfb_console_ready_screen();
     uart_puts("infinos> ");
+}
+
+static void recovery_handle_key(char key)
+{
+    if (!recovery_prompt_active || key == '\r' || key == '\n') {
+        return;
+    }
+
+    if (key == 'p' || key == 'P') {
+        recovery_format_armed = 0;
+        recovery_preserve_data();
+        return;
+    }
+
+    if ((key == 'w' || key == 'W') &&
+        recovery_format_allowed && !recovery_format_armed) {
+        recovery_format_armed = 1;
+        console_write_color(
+            "\nERASE THE ENTIRE DISK? Press Y to confirm, any other key to cancel.\n",
+            FB_CYAN);
+        uart_puts(
+            "\r\nERASE THE ENTIRE DISK? Press Y to confirm, any other key to cancel.\r\n");
+        return;
+    }
+
+    if (!recovery_format_armed) {
+        return;
+    }
+
+    recovery_format_armed = 0;
+
+    if (key != 'y' && key != 'Y') {
+        console_write("Formatting cancelled.\n");
+        uart_puts("Formatting cancelled.\r\n");
+        return;
+    }
+
+    console_write("\nFormatting disk...\n");
+    uart_puts("\r\nFormatting disk...\r\n");
+
+    if (request_infinfs_recovery_format()) {
+        recovery_prompt_active = 0;
+        microkit_dbg_puts("INFINOS|RECOVERY: FORMAT: success\n");
+        ramfb_console_ready_screen();
+        uart_puts("Disk recovery complete.\r\ninfinos> ");
+    } else {
+        recovery_format_allowed = 0;
+        console_write_color(
+            "Disk recovery failed. Disk remains in recovery mode.\n",
+            FB_CYAN);
+        console_write_color(
+            "Destructive recovery disabled until restart and status verification.\n",
+            FB_MUTED);
+        uart_puts(
+            "Disk recovery failed. Disk remains in recovery mode.\r\n");
+        uart_puts(
+            "Destructive recovery disabled until restart and status verification.\r\n");
+    }
 }
 
 static volatile uint32_t *virtio_kbd_reg(uint32_t offset)
@@ -2936,8 +3013,12 @@ static void console_key(uint16_t code, uint32_t value)
         return;
 
     if (recovery_prompt_active) {
-        if (code == 25U && value == 1U) {
-            recovery_preserve_data();
+        if (value == 1U) {
+            char key = 0;
+            if (code == 25U) key = 'p';
+            if (code == 17U) key = 'w';
+            if (code == 21U) key = 'y';
+            recovery_handle_key(key != 0 ? key : 0x01);
         }
         return;
     }
@@ -3255,6 +3336,23 @@ static int query_infinfs_recovery(
     return 1;
 }
 
+static int request_infinfs_recovery_format(void)
+{
+    microkit_dbg_puts(
+        "INFINOS|RECOVERY: requesting destructive disk format\n");
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_RECOVERY_FORMAT);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, 2U));
+
+    return microkit_msginfo_get_label(response) == 0 &&
+           microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+           microkit_mr_get(0) == INFINFS_STATUS_OK;
+}
+
 static int test_infinfs(void)
 {
     static const char path[] = "/infinfs-selftest.tmp";
@@ -3536,6 +3634,11 @@ void init(void)
             "INFINOS|RECOVERY: status query failed\n");
     }
 
+    recovery_format_allowed =
+        recovery_status_ok &&
+        recovery_state == INFINFS_RECOVERY_CORRUPT &&
+        recovery_mounted == 0U;
+
     if (!storage_ok) {
         microkit_dbg_puts("INFINOS|STORAGE_TEST: FAIL\n");
     }
@@ -3658,12 +3761,26 @@ void init(void)
 
     if (recovery_pending || !recovery_status_ok) {
         recovery_prompt_active = 1;
+        recovery_format_armed = 0;
         uart_puts("  STORAGE RECOVERY REQUIRED.\r\n");
-        uart_puts(
-            "  Physical disk preserved. Press P to use volatile storage.\r\n");
+
+        if (recovery_format_allowed) {
+            uart_puts(
+                "  P: preserve disk; W then Y: erase and recover disk.\r\n");
+        } else {
+            uart_puts(
+                "  Disk formatting unavailable; only P (preserve) is allowed.\r\n");
+        }
+
         microkit_dbg_puts("INFINOS|CONTROL: RECOVERY REQUIRED\n");
         ramfb_recovery_screen();
-        uart_puts("\r\nPress P to preserve data and continue: ");
+
+        if (recovery_format_allowed) {
+            uart_puts(
+                "\r\nPress P to preserve or W to begin disk recovery: ");
+        } else {
+            uart_puts("\r\nPress P to preserve disk and continue: ");
+        }
     } else {
         if (all_ok) {
             uart_puts("  InfinOS ready. Type 'help' for commands.\r\n");
@@ -3697,9 +3814,7 @@ void notified(microkit_channel ch)
         char c = (char)(*uart_reg(UART_DR) & 0xFFU);
 
         if (recovery_prompt_active) {
-            if (c == 'p' || c == 'P') {
-                recovery_preserve_data();
-            }
+            recovery_handle_key(c);
             continue;
         }
 

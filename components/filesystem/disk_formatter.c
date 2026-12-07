@@ -257,3 +257,49 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
 
     return 1;
 }
+
+
+/*
+ * Explicit destructive recovery operation.
+ *
+ * Unlike the automatic blank-disk formatter, this operation deliberately
+ * erases every sector before creating a new filesystem. The caller must
+ * obtain FORMAT write authorization before invoking it.
+ */
+int infinfs_disk_wipe_and_format_volume(
+    const infinfs_disk_io_t *disk)
+{
+    const uint32_t batch_sectors = INFINFS_DISK_MAX_READ_SECTORS;
+
+    if (disk == 0 ||
+        disk->write_many == 0 ||
+        disk->batch_buffer == 0) {
+        return 0;
+    }
+
+    const uint32_t batch_bytes =
+        batch_sectors * INFINFS_DISK_SECTOR_SIZE;
+
+    for (uint32_t i = 0U; i < batch_bytes; i++) {
+        disk->batch_buffer[i] = 0U;
+    }
+
+    for (uint32_t first = 0U;
+         first < INFINFS_DISK_TOTAL_SECTORS;) {
+        uint32_t count = INFINFS_DISK_TOTAL_SECTORS - first;
+
+        if (count > batch_sectors) {
+            count = batch_sectors;
+        }
+
+        if (!infinfs_disk_write_many(
+                disk, first, count, disk->batch_buffer)) {
+            return 0;
+        }
+
+        first += count;
+    }
+
+    /* The disk is now blank; reuse the existing verified formatter. */
+    return infinfs_disk_format_volume(disk);
+}
