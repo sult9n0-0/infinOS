@@ -63,6 +63,9 @@ _Static_assert(sizeof(infinos_task_response_t) == 4,
 #define INFINOS_TASK_OP_STATUS   4U
 #define INFINOS_TASK_OP_COMMIT_RESULT 5U
 #define INFINOS_TASK_OP_GET_RESULT    6U
+#define INFINOS_TASK_OP_STATS        7U
+
+#define INFINOS_TASK_STATS_RESPONSE_WORDS 13U
 
 #define INFINOS_STATUS_FULL       4U
 #define INFINOS_STATUS_NOT_FOUND  5U

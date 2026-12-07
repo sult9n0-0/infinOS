@@ -15,6 +15,10 @@
 #include "../filesystem/filesystem.h"
 
 uintptr_t uart_regs;
+uintptr_t rtc_regs;
+
+/* Previous benchmark samples for CPU utilisation calculations. */
+
 
 /* Microkit-provided framebuffer and FW_CFG addresses. */
 uintptr_t framebuffer_vaddr;
@@ -47,6 +51,32 @@ static size_t uart_input_length;
 static volatile uint32_t *uart_reg(uint32_t offset)
 {
     return (volatile uint32_t *)(uart_regs + offset);
+}
+
+/* QEMU virt ARM PL031 real-time clock. */
+#define RTC_DR   0x000U
+#define RTC_MR   0x004U
+#define RTC_CR   0x00CU
+#define RTC_IMSC 0x010U
+#define RTC_ICR  0x01CU
+
+static volatile uint32_t *rtc_reg(uint32_t offset)
+{
+    return (volatile uint32_t *)(rtc_regs + offset);
+}
+
+static void rtc_start(void)
+{
+    *rtc_reg(RTC_CR) = 1U;
+    *rtc_reg(RTC_ICR) = 1U;
+    *rtc_reg(RTC_MR) = *rtc_reg(RTC_DR) + 1U;
+    *rtc_reg(RTC_IMSC) = 1U;
+}
+
+static void rtc_stop(void)
+{
+    *rtc_reg(RTC_IMSC) = 0U;
+    *rtc_reg(RTC_ICR) = 1U;
 }
 
 static void uart_putc(char c)
@@ -198,6 +228,38 @@ static int check_worker_queue_request(
 }
 
 
+static int get_worker_task_stats(
+    uint32_t stats[INFINOS_TASK_STATS_RESPONSE_WORDS])
+{
+    if (stats == NULL) {
+        return 0;
+    }
+
+    microkit_mr_set(0, INFINOS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_TASK_OP_STATS);
+    microkit_mr_set(2, 0U);
+    microkit_mr_set(3, 0U);
+
+    microkit_msginfo response = microkit_ppcall(
+        0,
+        microkit_msginfo_new(
+            INFINOS_MSG_TASK_QUEUE,
+            INFINOS_TASK_QUEUE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_TASK_STATS_RESPONSE_WORDS) {
+        return 0;
+    }
+
+    for (uint32_t i = 0U; i < INFINOS_TASK_STATS_RESPONSE_WORDS; i++) {
+        stats[i] = (uint32_t)microkit_mr_get((seL4_Uint8)i);
+    }
+
+    return stats[0] == INFINOS_STATUS_OK;
+}
+
+
 static int check_worker_dag_request(
     uint32_t operation,
     uint32_t arg1,
@@ -269,6 +331,44 @@ static uint32_t monitor_malformed_request(
     }
 
     return (uint32_t)microkit_mr_get(0);
+}
+
+static int monitor_get_process_stats(
+    uint64_t values[INFINOS_MONITOR_PROCESS_STATS_WORDS])
+{
+    microkit_mr_set(0, INFINOS_MONITOR_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_MONITOR_OP_GET_PROCESS_STATS);
+
+    microkit_dbg_puts("CTRL: sending process stats request\n");
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_MONITOR_CHANNEL,
+        microkit_msginfo_new(INFINOS_MONITOR_MSG, 2U));
+
+
+    microkit_dbg_puts("CTRL: response label=");
+    microkit_dbg_put32(microkit_msginfo_get_label(response));
+    microkit_dbg_puts(" count=");
+    microkit_dbg_put32(microkit_msginfo_get_count(response));
+    microkit_dbg_puts("\n");
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_MONITOR_PROCESS_STATS_WORDS) {
+        return 0;
+    }
+
+    for (uint32_t i = 0;
+         i < INFINOS_MONITOR_PROCESS_STATS_WORDS; i++) {
+        values[i] = microkit_mr_get(i);
+    }
+
+    if (values[0] != INFINOS_MONITOR_STATUS_OK) {
+        return 0;
+    }
+
+
+    return 1;
 }
 
 static uint32_t monitor_authorize_raw(
@@ -2832,6 +2932,184 @@ static int command_filesystem_dispatch(
 static int command_filesystem_dispatch(
     const char *input, int graphical);
 
+
+static uint32_t top_active;
+static uint32_t top_selected;
+
+static void top_format_u64(uint64_t value, char out[21])
+{
+    char tmp[21];
+    uint32_t n = 0U;
+
+    do {
+        tmp[n++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0U && n < 20U);
+
+    for (uint32_t i = 0U; i < n; i++)
+        out[i] = tmp[n - i - 1U];
+
+    out[n] = '\0';
+}
+
+static void top_format_share(
+    uint64_t delta, uint64_t total, char out[12])
+{
+    if (total == 0U) {
+        out[0] = '-';
+        out[1] = '-';
+        out[2] = '\0';
+        return;
+    }
+
+    uint64_t tenths = (delta * 1000U) / total;
+    char whole[21];
+    top_format_u64(tenths / 10U, whole);
+
+    uint32_t i = 0U;
+    while (whole[i] != '\0' && i < 7U) {
+        out[i] = whole[i];
+        i++;
+    }
+
+    out[i++] = '.';
+    out[i++] = (char)('0' + tenths % 10U);
+    out[i++] = '%';
+    out[i] = '\0';
+}
+
+static uint64_t top_stats[INFINOS_MONITOR_PROCESS_STATS_WORDS];
+static char top_shares[INFINOS_MONITOR_PROCESS_COUNT][12];
+static uint32_t top_snapshot_valid;
+
+static void top_sample(void)
+{
+    uint64_t stats[INFINOS_MONITOR_PROCESS_STATS_WORDS];
+
+    if (!monitor_get_process_stats(stats)) {
+        top_snapshot_valid = 0U;
+        return;
+    }
+
+    uint64_t total = stats[INFINOS_MONITOR_PROCESS_TOTAL_INDEX];
+
+    for (uint32_t i = 0U;
+         i < INFINOS_MONITOR_PROCESS_COUNT; i++) {
+        uint32_t base =
+            1U + i * INFINOS_MONITOR_PROCESS_RECORD_WORDS;
+
+        uint64_t scheduled = stats[base + 1U];
+
+        if (total > 0U) {
+            top_format_share(scheduled, total, top_shares[i]);
+        } else {
+            top_shares[i][0] = '-';
+            top_shares[i][1] = '-';
+            top_shares[i][2] = '\0';
+        }
+    }
+
+    for (uint32_t i = 0U;
+         i < INFINOS_MONITOR_PROCESS_STATS_WORDS; i++) {
+        top_stats[i] = stats[i];
+    }
+
+    top_snapshot_valid = 1U;
+}
+
+static void top_render(void)
+{
+    static const char *names[INFINOS_MONITOR_PROCESS_COUNT] = {
+        "control", "worker", "object_store",
+        "infinfs", "wasm", "storage"
+    };
+
+    if (!top_snapshot_valid) {
+        ramfb_fill_rect(16U, 136U, 992U, 48U, FB_PANEL);
+        ramfb_draw_text_large(
+            32U, 152U, "PROCESS STATISTICS UNAVAILABLE",
+            FB_WHITE, FB_PANEL);
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+
+    for (uint32_t i = 0U;
+         i < INFINOS_MONITOR_PROCESS_COUNT; i++) {
+        uint32_t base =
+            1U + i * INFINOS_MONITOR_PROCESS_RECORD_WORDS;
+        uint32_t y = 136U + i * 64U;
+        uint32_t selected = (i == top_selected);
+
+        uint32_t background = selected ? FB_GREEN : FB_PANEL;
+        uint32_t foreground = selected ? FB_BG : FB_WHITE;
+
+        char cycles[21];
+        char schedules[21];
+
+        top_format_u64(top_stats[base + 1U], cycles);
+        top_format_u64(top_stats[base + 2U], schedules);
+
+        ramfb_fill_rect(16U, y, 992U, 48U, background);
+
+        ramfb_draw_text_large(
+            32U, y + 16U, names[i], foreground, background);
+        ramfb_draw_text_large(
+            240U, y + 16U, top_shares[i], foreground, background);
+        ramfb_draw_text_large(
+            400U, y + 16U, cycles, foreground, background);
+        ramfb_draw_text_large(
+            800U, y + 16U, schedules, foreground, background);
+    }
+
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void top_refresh(void)
+{
+    top_sample();
+    top_render();
+}
+
+static void top_enter(void)
+{
+    top_selected = 0U;
+
+    ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+    ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, 76U, FB_PANEL);
+
+    ramfb_draw_text_large(
+        16U, 16U, "INFINOS TOP", FB_CYAN, FB_PANEL);
+    ramfb_draw_text_large(
+        16U, 48U, "PROCESS MONITOR", FB_MUTED, FB_PANEL);
+
+    ramfb_draw_text_large(
+        32U, 96U, "SERVICE", FB_CYAN, FB_BG);
+    ramfb_draw_text_large(
+        240U, 96U, "CPU%", FB_CYAN, FB_BG);
+    ramfb_draw_text_large(
+        400U, 96U, "SCHEDULED CYCLES", FB_CYAN, FB_BG);
+    ramfb_draw_text_large(
+        800U, 96U, "SCHEDULES", FB_CYAN, FB_BG);
+
+    ramfb_fill_rect(0U, 680U, RAMFB_WIDTH, 88U, FB_PANEL);
+    ramfb_draw_text_large(
+        16U, 696U, "UP/DOWN: SELECT", FB_WHITE, FB_PANEL);
+    ramfb_draw_text_large(
+        16U, 728U, "R: REFRESH    Q: EXIT",
+        FB_GREEN, FB_PANEL);
+
+    top_active = 1U;
+    rtc_start();
+    top_refresh();
+}
+
+static void top_exit(void)
+{
+    rtc_stop();
+    top_active = 0U;
+    ramfb_console_ready_screen();
+}
+
 static void command_dispatch(const char *input, int graphical)
 {
     if (command_filesystem_dispatch(input, graphical))
@@ -2841,16 +3119,125 @@ static void command_dispatch(const char *input, int graphical)
         command_puts(graphical,
             "Commands: help ps mem storage sysinfo version clear "
             "uptime shutdown reboot exit ls mkdir rmdir touch rm write cat\n");
+    } else if (command_matches(input, "top")) {
+        if (framebuffer_vaddr != 0U)
+            top_enter();
+        else
+            command_puts(graphical,
+                "top requires the framebuffer console.\\n");
     } else if (command_matches(input, "ps")) {
+        uint64_t process_stats[
+            INFINOS_MONITOR_PROCESS_STATS_WORDS];
+
         command_puts(graphical,
-            "INFINOS PROTECTION DOMAINS\n"
-            "NAME             TYPE\n"
-            "control          CONTROL\n"
-            "worker           SERVICE\n"
-            "object_store     SERVICE\n"
-            "monitor          SECURITY\n"
-            "observer         SERVICE\n"
-            "wasm             RUNTIME\n");
+            "INFINOS PROCESS SNAPSHOT\n"
+            "ID  SERVICE          CPU%    SCHED CYCLES   SCHEDULES\n"
+            "------------------------------------------------\n");
+
+        if (monitor_get_process_stats(process_stats)) {
+            static const char *names[INFINOS_MONITOR_PROCESS_COUNT] = {
+                "control", "worker", "object_store",
+                "infinfs", "wasm", "storage"
+            };
+
+            uint64_t core_delta =
+                process_stats[INFINOS_MONITOR_PROCESS_TOTAL_INDEX];
+
+            uint32_t interval_valid = core_delta > 0U;
+
+            for (uint32_t i = 0U;
+                 i < INFINOS_MONITOR_PROCESS_COUNT; i++) {
+                uint32_t base =
+                    1U + i * INFINOS_MONITOR_PROCESS_RECORD_WORDS;
+
+                uint64_t scheduled = process_stats[base + 1U];
+
+                command_put_u64(graphical, process_stats[base]);
+                command_puts(graphical, "   ");
+                command_puts(graphical, names[i]);
+                command_puts(graphical, "   ");
+
+                if (interval_valid && core_delta > 0U) {
+                    uint64_t cpu_tenths =
+                        (scheduled * 1000U) / core_delta;
+
+                    if (cpu_tenths > 1000U) {
+                        cpu_tenths = 1000U;
+                    }
+
+                    command_put_u64(graphical, cpu_tenths / 10U);
+                    command_putc(graphical, '.');
+                    command_putc(graphical,
+                        (char)('0' + cpu_tenths % 10U));
+                    command_puts(graphical, "%");
+                } else {
+                    command_puts(graphical, "--");
+                }
+
+                command_puts(graphical, "   ");
+                command_put_u64(graphical, scheduled);
+                command_puts(graphical, "   ");
+                command_put_u64(graphical, process_stats[base + 2U]);
+                command_puts(graphical, "\n");
+            }
+
+
+            command_puts(graphical,
+                "\nKERNEL CYCLES / ENTRIES\n");
+
+            for (uint32_t i = 0;
+                 i < INFINOS_MONITOR_PROCESS_COUNT; i++) {
+                uint32_t base =
+                    1U + i * INFINOS_MONITOR_PROCESS_RECORD_WORDS;
+
+                command_puts(graphical, names[i]);
+                command_puts(graphical, ": ");
+                command_put_u64(graphical, process_stats[base + 3U]);
+                command_puts(graphical, " / ");
+                command_put_u64(graphical, process_stats[base + 4U]);
+                command_puts(graphical, "\n");
+            }
+        } else {
+            command_puts(graphical,
+                "Process statistics unavailable\n");
+        }
+
+        uint32_t stats[INFINOS_TASK_STATS_RESPONSE_WORDS];
+
+        if (get_worker_task_stats(stats)) {
+            command_puts(graphical, "\nWORKER TASK STATISTICS\nQUEUE: ");
+            command_put_u64(graphical, stats[2]);
+            command_putc(graphical, '/');
+            command_put_u64(graphical, stats[1]);
+
+            command_puts(graphical, "\nQUEUED: ");
+            command_put_u64(graphical, stats[3]);
+            command_puts(graphical, "  RUNNING: ");
+            command_put_u64(graphical, stats[4]);
+
+            command_puts(graphical, "\nCOMPLETED: ");
+            command_put_u64(graphical, stats[5]);
+            command_puts(graphical, "  FAILED: ");
+            command_put_u64(graphical, stats[6]);
+            command_puts(graphical, "  BLOCKED: ");
+            command_put_u64(graphical, stats[7]);
+
+            command_puts(graphical, "\nDAG STATE: ");
+            command_put_u64(graphical, stats[8]);
+            command_puts(graphical, "\nDAG QUEUED: ");
+            command_put_u64(graphical, stats[9]);
+            command_puts(graphical, "  RUNNING: ");
+            command_put_u64(graphical, stats[10]);
+
+            command_puts(graphical, "\nDAG COMPLETED: ");
+            command_put_u64(graphical, stats[11]);
+            command_puts(graphical, "  FAILED: ");
+            command_put_u64(graphical, stats[12]);
+            command_puts(graphical, "\n");
+        } else {
+            command_puts(graphical,
+                "\nWORKER TASK STATISTICS: unavailable\n");
+        }
     } else if (command_matches(input, "mem")) {
         command_puts(graphical,
             "INFINOS MEMORY CONFIGURATION\n"
@@ -3011,6 +3398,23 @@ static void console_key(uint16_t code, uint32_t value)
 
     if (value == 0U)
         return;
+
+    if (top_active) {
+        if (code == 103U) {
+            if (top_selected > 0U)
+                top_selected--;
+            top_render();
+        } else if (code == 108U) {
+            if (top_selected + 1U < INFINOS_MONITOR_PROCESS_COUNT)
+                top_selected++;
+            top_render();
+        } else if (code == 16U) {
+            top_exit();
+        } else if (code == 19U) {
+            top_refresh();
+        }
+        return;
+    }
 
     if (recovery_prompt_active) {
         if (value == 1U) {
@@ -3891,6 +4295,18 @@ void init(void)
 
 void notified(microkit_channel ch)
 {
+    if (ch == 7U) {
+        *rtc_reg(RTC_ICR) = 1U;
+
+        if (top_active) {
+            *rtc_reg(RTC_MR) = *rtc_reg(RTC_DR) + 1U;
+            top_refresh();
+        }
+
+        microkit_irq_ack(ch);
+        return;
+    }
+
     if (ch == 5U) {
         virtio_keyboard_irq();
         return;

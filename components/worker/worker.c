@@ -10,6 +10,59 @@ static infinos_task_queue_t task_queue;
 static infinos_task_dag_t task_dag;
 static infinos_task_result_table_t task_results;
 
+static microkit_msginfo handle_task_stats(void)
+{
+    uint32_t queue_counts[5] = {0U};
+    uint32_t dag_counts[4] = {0U};
+
+    for (uint32_t i = 0U; i < INFINOS_TASK_QUEUE_CAPACITY; i++) {
+        const infinos_task_entry_t *entry = &task_queue.entries[i];
+
+        if (entry->request_id == 0U) {
+            continue;
+        }
+
+        if (entry->state <= INFINOS_TASK_BLOCKED) {
+            queue_counts[entry->state]++;
+        }
+    }
+
+    for (uint32_t i = 0U; i < INFINOS_TASK_DAG_STAGES; i++) {
+        const infinos_task_dag_entry_t *entry = &task_dag.entries[i];
+
+        if (entry->request_id == 0U) {
+            continue;
+        }
+
+        if (entry->state == INFINOS_TASK_QUEUED) {
+            dag_counts[0]++;
+        } else if (entry->state == INFINOS_TASK_RUNNING) {
+            dag_counts[1]++;
+        } else if (entry->state == INFINOS_TASK_COMPLETED) {
+            dag_counts[2]++;
+        } else if (entry->state == INFINOS_TASK_FAILED) {
+            dag_counts[3]++;
+        }
+    }
+
+    microkit_mr_set(0, INFINOS_STATUS_OK);
+    microkit_mr_set(1, INFINOS_TASK_QUEUE_CAPACITY);
+    microkit_mr_set(2, task_queue.fifo_count);
+
+    for (uint32_t i = 0U; i < 5U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 3U), queue_counts[i]);
+    }
+
+    microkit_mr_set(8, task_dag.state);
+
+    for (uint32_t i = 0U; i < 4U; i++) {
+        microkit_mr_set((seL4_Uint8)(i + 9U), dag_counts[i]);
+    }
+
+    return microkit_msginfo_new(
+        0, INFINOS_TASK_STATS_RESPONSE_WORDS);
+}
+
 static microkit_msginfo queue_response(
     infinos_status_t status,
     uint32_t request_id,
@@ -176,6 +229,14 @@ static microkit_msginfo handle_queue_request(
     if (version != INFINOS_PROTOCOL_VERSION) {
         return queue_response(
             INFINOS_STATUS_UNSUPPORTED_VERSION, 0U, 0U, 0U);
+    }
+
+    if (operation == INFINOS_TASK_OP_STATS) {
+        if (arg1 != 0U || arg2 != 0U) {
+            return queue_response(
+                INFINOS_STATUS_INVALID, 0U, 0U, 0U);
+        }
+        return handle_task_stats();
     }
 
     if (operation == INFINOS_TASK_OP_SUBMIT) {

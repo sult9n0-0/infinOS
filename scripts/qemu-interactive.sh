@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-test -f build/loader.img || {
+BUILD_DIR="${INFINOS_BUILD_DIR:-build}"
+test -f "$BUILD_DIR/loader.img" || {
     echo "Build first with: make"
     exit 1
 }

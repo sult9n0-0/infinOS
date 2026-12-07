@@ -15,6 +15,7 @@
     <memory_region name="filesystem_storage_staging" size="0x800000"/>
     <memory_region name="object_store_storage_staging" size="0x1000"/>
     <memory_region name="uart" size="0x1000" phys_addr="0x09000000"/>
+<memory_region name="rtc" size="0x1000" phys_addr="0x09010000"/>
     <!-- QEMU RAMFB framebuffer: 4 MiB, allocated as contiguous 2 MiB pages. -->
     <memory_region name="framebuffer" size="0x400000" page_size="0x200000"/>
     <!-- FW_CFG DMA descriptors and RAMFB configuration. -->
@@ -61,6 +62,7 @@
         <map mr="framebuffer" vaddr="0xC000000" perms="rw" setvar_vaddr="framebuffer_vaddr"/>
         <map mr="fwcfg_dma" vaddr="0xD000000" perms="rw" setvar_vaddr="fwcfg_dma_vaddr"/>
         <map mr="fwcfg" vaddr="0xE000000" perms="rw" cached="false" setvar_vaddr="fwcfg_regs"/>
+<map mr="rtc" vaddr="0x12000000" perms="rw" cached="false" setvar_vaddr="rtc_regs"/>
         <setvar symbol="framebuffer_paddr" region_paddr="framebuffer"/>
         <setvar symbol="fwcfg_dma_paddr" region_paddr="fwcfg_dma"/>
         <map mr="virtio_keyboard" vaddr="0xF000000"
@@ -73,6 +75,7 @@
                 region_paddr="virtio_keyboard_queue"/>
         <irq irq="79" id="5"/>
         <irq irq="33" id="4"/>
+<irq irq="34" id="7"/>
     </protection_domain>
 
     <protection_domain name="worker" domain="worker" priority="100" passive="true">
@@ -102,6 +105,14 @@
     </protection_domain>
 
     <protection_domain name="infinos_monitor" domain="observer" priority="110">
+        <cspace>
+            <cap_tcb slot="1" pd="control"/>
+            <cap_tcb slot="2" pd="worker"/>
+            <cap_tcb slot="3" pd="object_store"/>
+            <cap_tcb slot="4" pd="infinfs"/>
+            <cap_tcb slot="5" pd="wasm"/>
+            <cap_tcb slot="6" pd="storage"/>
+        </cspace>
         <program_image path="monitor.elf"/>
     </protection_domain>
 

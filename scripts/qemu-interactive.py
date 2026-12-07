@@ -11,6 +11,10 @@ import tty
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = Path(os.environ.get("INFINOS_BUILD_DIR", "build"))
+if not BUILD_DIR.is_absolute():
+    BUILD_DIR = ROOT / BUILD_DIR
+LOADER_IMAGE = BUILD_DIR / "loader.img"
 
 disk_image = Path(os.environ.get(
     "INFINOS_DISK_IMAGE",
@@ -25,11 +29,15 @@ if not disk_image.is_file():
 SERIAL_PATH = f"/tmp/infinos-serial-{os.getpid()}.sock"
 MONITOR_PATH = f"/tmp/infinos-monitor-{os.getpid()}.sock"
 SHUTDOWN_TOKEN = b"INFINOS|SHUTDOWN_REQUEST"
+DIAG_PREFIX = b"INFINOS|DIAG|"
+DIAG_LOG_PATH = ROOT / "infinos-diagnostics.log"
 
 qemu = None
 old_terminal = None
 monitor = None
 serial = None
+diag_log = None
+diag_state = None
 
 def connect_socket(path):
     deadline = time.monotonic() + 15
@@ -45,9 +53,47 @@ def connect_socket(path):
             time.sleep(0.05)
     raise RuntimeError(f"Timed out connecting to {path}")
 
+
+def route_serial_output(data, log_file, state):
+    console = bytearray()
+
+    for byte in data:
+        if state["diag"]:
+            state["line"].append(byte)
+
+            if byte == 0x0A:
+                log_file.write(state["line"])
+                state["line"].clear()
+                state["diag"] = False
+                state["line_start"] = True
+
+        elif state["line_start"]:
+            state["probe"].append(byte)
+            probe = state["probe"]
+
+            if DIAG_PREFIX.startswith(probe):
+                if probe == DIAG_PREFIX:
+                    state["line"].extend(probe)
+                    probe.clear()
+                    state["diag"] = True
+            else:
+                console.extend(probe)
+                probe.clear()
+                state["line_start"] = (byte == 0x0A)
+
+        else:
+            console.append(byte)
+
+            if byte == 0x0A:
+                state["line_start"] = True
+
+    if console:
+        os.write(sys.stdout.fileno(), console)
+
+
 try:
-    if not (ROOT / "build/loader.img").is_file():
-        raise RuntimeError("Build first with: make")
+    if not LOADER_IMAGE.is_file():
+        raise RuntimeError(f"Loader image does not exist: {LOADER_IMAGE}")
 
     qemu = subprocess.Popen([
         "qemu-system-aarch64",
@@ -67,7 +113,7 @@ try:
         f"socket,id=monitor,path={MONITOR_PATH},server=on,wait=off",
         "-mon", "chardev=monitor,mode=readline",
         "-device",
-        "loader,file=build/loader.img,addr=0x70000000,cpu-num=0",
+        f"loader,file={LOADER_IMAGE},addr=0x70000000,cpu-num=0",
     ], cwd=ROOT)
 
     serial = connect_socket(SERIAL_PATH)
@@ -86,7 +132,16 @@ try:
 
     selector.register(stdin_fd, selectors.EVENT_READ, "stdin")
 
+    diag_log = DIAG_LOG_PATH.open("ab", buffering=0)
+    diag_state = {
+        "line_start": True,
+        "probe": bytearray(),
+        "line": bytearray(),
+        "diag": False,
+    }
+
     print("InfinOS running. Type shutdown to stop QEMU.", flush=True)
+    print(f"Diagnostics log: {DIAG_LOG_PATH}", flush=True)
 
     recent = b""
     shutdown_sent = False
@@ -100,7 +155,7 @@ try:
                 if not data:
                     break
 
-                os.write(sys.stdout.fileno(), data)
+                route_serial_output(data, diag_log, diag_state)
 
                 combined = recent + data
                 if not shutdown_sent and SHUTDOWN_TOKEN in combined:
@@ -147,6 +202,13 @@ except Exception as exc:
         qemu.terminate()
 
 finally:
+    if diag_log is not None:
+        if diag_state["diag"] and diag_state["line"]:
+            diag_log.write(diag_state["line"])
+        elif diag_state["probe"]:
+            os.write(sys.stdout.fileno(), diag_state["probe"])
+        diag_log.close()
+
     if old_terminal is not None:
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN,
                           old_terminal)
