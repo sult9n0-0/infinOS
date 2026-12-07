@@ -16,6 +16,10 @@ int virtio_blk_read_sectors(
     uint64_t first_sector,
     uint32_t sector_count,
     uint8_t *output);
+int virtio_blk_write_sectors(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *input);
 int virtio_blk_write_sector(uint64_t sector, const uint8_t *input);
 
 #endif

@@ -3,8 +3,11 @@
 #include "disk_format.h"
 #include "disk_mount.h"
 
-static uint8_t disk_scan_batch[
+static _Alignas(8) uint8_t disk_scan_batch[
     INFINFS_DISK_MAX_READ_SECTORS * INFINFS_DISK_SECTOR_SIZE];
+
+typedef uint64_t disk_scan_word_t
+    __attribute__((__may_alias__));
 
 static int sectors_are_zero(
     const uint8_t *buffer,
@@ -12,8 +15,31 @@ static int sectors_are_zero(
 {
     uint32_t byte_count =
         sector_count * INFINFS_DISK_SECTOR_SIZE;
+    uint32_t i = 0U;
 
-    for (uint32_t i = 0U; i < byte_count; i++) {
+    /* Handle any initial bytes needed to reach 8-byte alignment. */
+    while (i < byte_count &&
+           (((uintptr_t)(buffer + i) & 7U) != 0U)) {
+        if (buffer[i] != 0U) {
+            return 0;
+        }
+        i++;
+    }
+
+    const disk_scan_word_t *words =
+        (const disk_scan_word_t *)(const void *)(buffer + i);
+    uint32_t word_count =
+        (byte_count - i) / sizeof(disk_scan_word_t);
+
+    for (uint32_t word = 0U; word < word_count; word++) {
+        if (words[word] != 0U) {
+            return 0;
+        }
+    }
+
+    i += word_count * sizeof(disk_scan_word_t);
+
+    for (; i < byte_count; i++) {
         if (buffer[i] != 0U) {
             return 0;
         }
@@ -73,6 +99,9 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
     uint8_t sector[INFINFS_DISK_SECTOR_SIZE];
     infinfs_disk_superblock_t superblock;
     infinfs_disk_node_t node;
+    uint8_t *format_buffer = disk != 0 && disk->batch_buffer != 0
+        ? disk->batch_buffer
+        : disk_scan_batch;
 
     if (disk == 0 || disk->read == 0 || disk->write == 0) {
         return 0;
@@ -82,14 +111,18 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
      * Refuse to format unless the entire physical disk is zero.
      * This protects data outside the filesystem metadata regions.
      */
+    uint8_t *scan_buffer = disk->batch_buffer != 0
+        ? disk->batch_buffer
+        : disk_scan_batch;
+
     for (uint32_t first = 0U;
          first < INFINFS_DISK_TOTAL_SECTORS;) {
         uint32_t count = next_batch_size(
             INFINFS_DISK_TOTAL_SECTORS - first);
 
         if (!infinfs_disk_read_many(
-                disk, first, count, disk_scan_batch) ||
-            !sectors_are_zero(disk_scan_batch, count)) {
+                disk, first, count, scan_buffer) ||
+            !sectors_are_zero(scan_buffer, count)) {
             return 0;
         }
 
@@ -105,15 +138,18 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
     }
 
     /*
-     * Construct and write all 64 metadata records.
+     * Construct all 64 metadata records in the batch buffer.
      * Four 128-byte records fit in each 512-byte sector.
      */
     for (uint32_t s = 0U;
          s < INFINFS_DISK_METADATA_SECTORS;
          s++) {
 
+        uint8_t *metadata_sector =
+            &format_buffer[s * INFINFS_DISK_SECTOR_SIZE];
+
         for (uint32_t i = 0U; i < INFINFS_DISK_SECTOR_SIZE; i++) {
-            sector[i] = 0U;
+            metadata_sector[i] = 0U;
         }
 
         for (uint32_t slot = 0U; slot < 4U; slot++) {
@@ -130,35 +166,41 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
 
             if (!infinfs_disk_node_encode(
                     &node,
-                    &sector[slot * INFINFS_DISK_NODE_SIZE])) {
+                    &metadata_sector[slot * INFINFS_DISK_NODE_SIZE])) {
                 return 0;
             }
         }
+    }
 
-        if (!infinfs_disk_write(
-                disk, INFINFS_DISK_METADATA_START + s, sector)) {
-            return 0;
-        }
+    if (!infinfs_disk_write_many(
+            disk,
+            INFINFS_DISK_METADATA_START,
+            INFINFS_DISK_METADATA_SECTORS,
+            format_buffer)) {
+        return 0;
+    }
 
-        if (disk->progress != 0) {
-            disk->progress(
-                disk->context,
-                INFINFS_DISK_PROGRESS_FORMAT_METADATA,
-                s + 1U,
-                INFINFS_DISK_METADATA_SECTORS);
-        }
+    if (disk->progress != 0) {
+        disk->progress(
+            disk->context,
+            INFINFS_DISK_PROGRESS_FORMAT_METADATA,
+            INFINFS_DISK_METADATA_SECTORS,
+            INFINFS_DISK_METADATA_SECTORS);
     }
 
     /*
-     * Initialize the allocation bitmap.
+     * Construct the allocation bitmap in the batch buffer.
      * Object-store sectors are permanently reserved.
      */
     for (uint32_t s = 0U;
          s < INFINFS_DISK_BITMAP_SECTORS;
          s++) {
 
+        uint8_t *bitmap_sector =
+            &format_buffer[s * INFINFS_DISK_SECTOR_SIZE];
+
         for (uint32_t i = 0U; i < INFINFS_DISK_SECTOR_SIZE; i++) {
-            sector[i] = 0U;
+            bitmap_sector[i] = 0U;
         }
 
         for (uint32_t i = 0U;
@@ -169,22 +211,25 @@ int infinfs_disk_format_volume(const infinfs_disk_io_t *disk)
 
             if (absolute_sector >= INFIN_DISK_OBJECT_STORE_START_SECTOR &&
                 absolute_sector < INFIN_DISK_OBJECT_STORE_END_SECTOR) {
-                sector[i / 8U] |= (uint8_t)(1U << (i % 8U));
+                bitmap_sector[i / 8U] |= (uint8_t)(1U << (i % 8U));
             }
         }
+    }
 
-        if (!infinfs_disk_write(
-                disk, INFINFS_DISK_BITMAP_START + s, sector)) {
-            return 0;
-        }
+    if (!infinfs_disk_write_many(
+            disk,
+            INFINFS_DISK_BITMAP_START,
+            INFINFS_DISK_BITMAP_SECTORS,
+            format_buffer)) {
+        return 0;
+    }
 
-        if (disk->progress != 0) {
-            disk->progress(
-                disk->context,
-                INFINFS_DISK_PROGRESS_FORMAT_BITMAP,
-                s + 1U,
-                INFINFS_DISK_BITMAP_SECTORS);
-        }
+    if (disk->progress != 0) {
+        disk->progress(
+            disk->context,
+            INFINFS_DISK_PROGRESS_FORMAT_BITMAP,
+            INFINFS_DISK_BITMAP_SECTORS,
+            INFINFS_DISK_BITMAP_SECTORS);
     }
 
     /*

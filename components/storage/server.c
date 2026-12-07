@@ -83,6 +83,28 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             count * INFINOS_STORAGE_SECTOR_SIZE);
     }
 
+    if (operation == INFINOS_STORAGE_OP_WRITE_SECTORS) {
+        if (ch != INFINOS_STORAGE_ENDPOINT ||
+            request_words != INFINOS_STORAGE_READ_MANY_REQUEST_WORDS) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
+        uint32_t count = (uint32_t)microkit_mr_get(3);
+        if (count == 0U ||
+            count > INFINOS_STORAGE_MAX_WRITE_SECTORS) {
+            return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
+        }
+
+        if (virtio_blk_write_sectors(
+                sector, count, STORAGE_STAGING) != 0) {
+            return respond(INFINOS_STORAGE_STATUS_IO, 0U);
+        }
+
+        return respond(
+            INFINOS_STORAGE_STATUS_OK,
+            count * INFINOS_STORAGE_SECTOR_SIZE);
+    }
+
     if (request_words != INFINOS_STORAGE_REQUEST_WORDS) {
         return respond(INFINOS_STORAGE_STATUS_INVALID, 0U);
     }

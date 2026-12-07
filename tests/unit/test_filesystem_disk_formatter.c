@@ -14,6 +14,7 @@ static int failed_read_sector = -1;
 static uint32_t write_attempts;
 static uint32_t batch_read_attempts;
 static uint32_t largest_batch_read;
+static uint32_t batch_write_attempts;
 
 static int backend_read(
     void *context,
@@ -51,6 +52,38 @@ static int backend_write(
     memcpy(&disk[sector * INFINFS_DISK_SECTOR_SIZE],
            buffer,
            INFINFS_DISK_SECTOR_SIZE);
+
+    return 1;
+}
+
+static int backend_write_many(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *buffer)
+{
+    uint8_t *disk = context;
+
+    batch_write_attempts++;
+
+    if (buffer == NULL ||
+        sector_count == 0U ||
+        sector_count > INFINFS_DISK_MAX_READ_SECTORS ||
+        first_sector >= TEST_DISK_SECTORS ||
+        sector_count > TEST_DISK_SECTORS - first_sector) {
+        return 0;
+    }
+
+    for (uint32_t i = 0U; i < sector_count; i++) {
+        if ((int)(first_sector + i) == failed_write_sector) {
+            return 0;
+        }
+    }
+
+    memcpy(
+        &disk[first_sector * INFINFS_DISK_SECTOR_SIZE],
+        buffer,
+        sector_count * INFINFS_DISK_SECTOR_SIZE);
 
     return 1;
 }
@@ -151,7 +184,8 @@ int main(void)
         .context = memory_disk,
         .read = backend_read,
         .write = backend_write,
-        .read_many = backend_read_many
+        .read_many = backend_read_many,
+        .write_many = backend_write_many
     };
 
     memset(memory_disk, 0, sizeof(memory_disk));
@@ -160,6 +194,7 @@ int main(void)
     write_attempts = 0U;
     batch_read_attempts = 0U;
     largest_batch_read = 0U;
+    batch_write_attempts = 0U;
 
     failures += !check(
         infinfs_disk_probe(&disk) ==
@@ -186,6 +221,14 @@ int main(void)
     failures += !check(
         infinfs_disk_format_volume(&disk),
         "format zeroed disk");
+
+    failures += !check(
+        batch_write_attempts == 2U,
+        "formatter uses exactly two batch writes");
+
+    failures += !check(
+        write_attempts == 1U,
+        "formatter commits with one final single-sector write");
 
     failures += !check(
         validate_metadata(),
@@ -314,6 +357,7 @@ int main(void)
     memset(memory_disk, 0, sizeof(memory_disk));
     failed_write_sector = 2;
     write_attempts = 0U;
+    batch_write_attempts = 0U;
 
     failures += !check(
         !infinfs_disk_format_volume(&disk),
@@ -322,6 +366,14 @@ int main(void)
     failures += !check(
         sector_is_zero(INFINFS_DISK_SUPERBLOCK_SECTOR),
         "failed format leaves superblock uncommitted");
+
+    failures += !check(
+        batch_write_attempts == 1U,
+        "metadata batch failure stops subsequent writes");
+
+    failures += !check(
+        write_attempts == 0U,
+        "metadata batch failure prevents superblock commit");
 
     failed_write_sector = -1;
 

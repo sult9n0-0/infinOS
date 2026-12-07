@@ -33,7 +33,7 @@
 #define VIRTIO_SECTOR_SIZE      512U
 #define VIRTIO_PAGE_SIZE        4096U
 #define VIRTIO_QUEUE_SIZE       128U
-#define VIRTIO_DMA_SIZE         0x200000U
+#define VIRTIO_DMA_SIZE         0x1000000U
 
 #define VIRTIO_STATUS_ACKNOWLEDGE 1U
 #define VIRTIO_STATUS_DRIVER      2U
@@ -46,7 +46,32 @@ uintptr_t virtio_blk_queue_paddr;
 
 static uint32_t configured_queue_size;
 static uint64_t capacity_sectors;
+/* Allow efficient word stores without strict-aliasing violations. */
+typedef uint64_t virtio_copy_word_t
+    __attribute__((__may_alias__));
+
 static int device_ready;
+
+static uint64_t infinfs_perf_ticks(void)
+{
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+    return ticks;
+}
+
+static uint32_t infinfs_perf_ms(uint64_t ticks)
+{
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency == 0U
+        ? 0U
+        : (uint32_t)((ticks * 1000U) / frequency);
+}
+
+static uint64_t perf_wait_ticks;
+static uint64_t perf_dma_copy_ticks;
+static uint64_t perf_read_bytes;
+static int perf_reported;
 
 
 #define VIRTIO_DESC_NEXT  1U
@@ -56,8 +81,8 @@ static int device_ready;
 
 #define VIRTIO_REQUEST_HEADER_OFFSET 0x10000U
 #define VIRTIO_REQUEST_DATA_OFFSET   0x10100U
-#define VIRTIO_MAX_READ_SECTORS      1024U
-#define VIRTIO_REQUEST_STATUS_OFFSET 0x90200U
+#define VIRTIO_MAX_READ_SECTORS      16384U
+#define VIRTIO_REQUEST_STATUS_OFFSET 0x810200U
 
 #define VIRTIO_READ_TIMEOUT 10000000U
 
@@ -319,8 +344,8 @@ int virtio_blk_read_sectors(
         dma + VIRTIO_REQUEST_STATUS_OFFSET;
 
     /*
-     * The batch data buffer occupies [0x10100, 0x90100).
-     * The status byte is at 0x90200, outside that range.
+     * The batch data buffer occupies [0x10100, 0x810100).
+     * The status byte is at 0x810200, outside that range.
      *
      * Descriptor chain:
      * header -> device-written data -> device-written status.
@@ -361,12 +386,14 @@ int virtio_blk_read_sectors(
     blk_write(VIRTIO_QUEUE_NOTIFY, 0U);
 
     uint32_t timeout = VIRTIO_READ_TIMEOUT;
+    uint64_t wait_start = infinfs_perf_ticks();
 
     while (used->index != expected_used_index && timeout > 0U) {
         timeout--;
     }
 
     blk_barrier();
+    perf_wait_ticks += infinfs_perf_ticks() - wait_start;
 
     if (timeout == 0U) {
         microkit_dbg_puts(
@@ -398,8 +425,56 @@ int virtio_blk_read_sectors(
 
     blk_barrier();
 
-    for (uint32_t i = 0U; i < byte_count; i++) {
-        output[i] = data[i];
+    uint64_t copy_start = infinfs_perf_ticks();
+
+    /*
+     * The DMA data area is 8-byte aligned and every block batch is a
+     * multiple of 8 bytes. Read it as volatile 64-bit words to avoid
+     * individual volatile byte loads.
+     */
+    const volatile uint64_t *data_words =
+        (const volatile uint64_t *)(const volatile void *)data;
+
+    if (((uintptr_t)output & 7U) == 0U) {
+        /*
+         * Both addresses are 8-byte aligned. Direct word transfers
+         * avoid eight separate byte stores for every DMA word.
+         */
+        virtio_copy_word_t *destination_words =
+            (virtio_copy_word_t *)(void *)output;
+
+        uint32_t word_count = byte_count / sizeof(uint64_t);
+
+        for (uint32_t word = 0U; word < word_count; word++) {
+            destination_words[word] = data_words[word];
+        }
+
+        for (uint32_t i = word_count * sizeof(uint64_t);
+             i < byte_count; i++) {
+            output[i] = data[i];
+        }
+    } else {
+        /* Preserve correctness for unaligned output buffers. */
+        for (uint32_t i = 0U; i < byte_count; i++) {
+            uint64_t word = data_words[i / sizeof(uint64_t)];
+            output[i] = (uint8_t)(
+                word >> ((i % sizeof(uint64_t)) * 8U));
+        }
+    }
+
+    perf_dma_copy_ticks += infinfs_perf_ticks() - copy_start;
+    perf_read_bytes += byte_count;
+
+    if (!perf_reported &&
+        perf_read_bytes >= 256ULL * 1024ULL * 1024ULL) {
+        perf_reported = 1;
+        microkit_dbg_puts("INFINOS|PERF: VirtIO wait ms=");
+        microkit_dbg_put32(infinfs_perf_ms(perf_wait_ticks));
+        microkit_dbg_puts(" DMA copy ms=");
+        microkit_dbg_put32(infinfs_perf_ms(perf_dma_copy_ticks));
+        microkit_dbg_puts(" bytes=");
+        microkit_dbg_put32((uint32_t)perf_read_bytes);
+        microkit_dbg_puts("\n");
     }
 
     return 0;
@@ -411,14 +486,22 @@ int virtio_blk_read_sector(uint64_t sector, uint8_t *output)
     return virtio_blk_read_sectors(sector, 1U, output);
 }
 
-int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
+int virtio_blk_write_sectors(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *input)
 {
     if (!device_ready ||
         configured_queue_size != VIRTIO_QUEUE_SIZE ||
         input == NULL ||
-        sector >= capacity_sectors) {
+        sector_count == 0U ||
+        sector_count > VIRTIO_MAX_READ_SECTORS ||
+        first_sector >= capacity_sectors ||
+        (uint64_t)sector_count > capacity_sectors - first_sector) {
         return -1;
     }
+
+    uint32_t byte_count = sector_count * VIRTIO_SECTOR_SIZE;
 
     volatile uint8_t *dma =
         (volatile uint8_t *)virtio_blk_queue_vaddr;
@@ -443,56 +526,57 @@ int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
         dma + VIRTIO_REQUEST_STATUS_OFFSET;
 
     header->type = VIRTIO_BLK_T_OUT;
-    header->reserved = 0;
-    header->sector = sector;
+    header->reserved = 0U;
+    header->sector = first_sector;
 
-    for (uint32_t i = 0; i < VIRTIO_SECTOR_SIZE; i++) {
+    /* Copy input into the dedicated VirtIO DMA buffer. */
+    for (uint32_t i = 0U; i < byte_count; i++) {
         data[i] = input[i];
     }
 
     *request_status = 0xFFU;
 
-    /* Device reads header and data, then writes status. */
+    /* Header and data are device-readable; status is device-writable. */
     desc[0].address =
         virtio_blk_queue_paddr + VIRTIO_REQUEST_HEADER_OFFSET;
     desc[0].length = sizeof(virtio_blk_request_t);
     desc[0].flags = VIRTIO_DESC_NEXT;
-    desc[0].next = 1;
+    desc[0].next = 1U;
 
     desc[1].address =
         virtio_blk_queue_paddr + VIRTIO_REQUEST_DATA_OFFSET;
-    desc[1].length = VIRTIO_SECTOR_SIZE;
+    desc[1].length = byte_count;
     desc[1].flags = VIRTIO_DESC_NEXT;
-    desc[1].next = 2;
+    desc[1].next = 2U;
 
     desc[2].address =
         virtio_blk_queue_paddr + VIRTIO_REQUEST_STATUS_OFFSET;
-    desc[2].length = 1;
+    desc[2].length = 1U;
     desc[2].flags = VIRTIO_DESC_WRITE;
-    desc[2].next = 0;
+    desc[2].next = 0U;
 
     blk_barrier();
 
     uint16_t available_index = avail->index;
     uint16_t expected_used_index = used->index + 1U;
 
-    avail->ring[available_index % VIRTIO_QUEUE_SIZE] = 0;
+    avail->ring[available_index % VIRTIO_QUEUE_SIZE] = 0U;
     avail->index = available_index + 1U;
 
     blk_barrier();
-    blk_write(VIRTIO_QUEUE_NOTIFY, 0);
+    blk_write(VIRTIO_QUEUE_NOTIFY, 0U);
 
     uint32_t timeout = VIRTIO_READ_TIMEOUT;
 
-    while (used->index != expected_used_index && timeout > 0) {
+    while (used->index != expected_used_index && timeout > 0U) {
         timeout--;
     }
 
     blk_barrier();
 
-    if (timeout == 0) {
+    if (timeout == 0U) {
         microkit_dbg_puts(
-            "INFINOS|STORAGE: sector write timed out\n");
+            "INFINOS|STORAGE: sector batch write timed out\n");
         return -1;
     }
 
@@ -502,7 +586,7 @@ int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
     uint32_t completed_id =
         used->ring[completed_index % VIRTIO_QUEUE_SIZE].id;
 
-    if (completed_id != 0) {
+    if (completed_id != 0U) {
         microkit_dbg_puts(
             "INFINOS|STORAGE: unexpected write descriptor\n");
         return -1;
@@ -510,9 +594,9 @@ int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
 
     uint8_t status = *request_status;
 
-    if (status != 0) {
+    if (status != 0U) {
         microkit_dbg_puts(
-            "INFINOS|STORAGE: block write returned error status=");
+            "INFINOS|STORAGE: block batch write returned error status=");
         microkit_dbg_put32(status);
         microkit_dbg_puts("\n");
         return -1;
@@ -520,6 +604,12 @@ int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
 
     blk_barrier();
     return 0;
+}
+
+
+int virtio_blk_write_sector(uint64_t sector, const uint8_t *input)
+{
+    return virtio_blk_write_sectors(sector, 1U, input);
 }
 
 static void virtio_blk_read_test(void)

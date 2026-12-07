@@ -21,6 +21,31 @@
 #define FS_STORAGE_STAGING \
     ((uint8_t *)(uintptr_t)INFINOS_STORAGE_STAGING_ADDRESS)
 
+/* Permit efficient word copies without violating strict aliasing. */
+typedef uint64_t fs_copy_word_t __attribute__((__may_alias__));
+
+
+static uint64_t fs_perf_ipc_ticks;
+static uint64_t fs_perf_copy_ticks;
+static uint64_t fs_perf_read_bytes;
+static int fs_perf_reported;
+
+static uint64_t fs_perf_ticks(void)
+{
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+    return ticks;
+}
+
+static uint32_t fs_perf_ms(uint64_t ticks)
+{
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency == 0U
+        ? 0U
+        : (uint32_t)((ticks * 1000ULL) / frequency);
+}
+
 
 _Static_assert(
     INFINOS_STORAGE_SECTOR_SIZE == INFINFS_DISK_SECTOR_SIZE,
@@ -211,11 +236,15 @@ static int storage_disk_read_many(
     microkit_mr_set(2, first_sector);
     microkit_mr_set(3, sector_count);
 
+    uint64_t ipc_start = fs_perf_ticks();
+
     microkit_msginfo response = microkit_ppcall(
         INFINOS_STORAGE_CHANNEL,
         microkit_msginfo_new(
             INFINOS_STORAGE_MSG,
             INFINOS_STORAGE_READ_MANY_REQUEST_WORDS));
+
+    fs_perf_ipc_ticks += fs_perf_ticks() - ipc_start;
 
     uint32_t expected_bytes =
         sector_count * INFINOS_STORAGE_SECTOR_SIZE;
@@ -240,8 +269,49 @@ static int storage_disk_read_many(
         return 0;
     }
 
-    for (uint32_t i = 0U; i < expected_bytes; i++) {
-        buffer[i] = FS_STORAGE_STAGING[i];
+    if (buffer != FS_STORAGE_STAGING) {
+        uint64_t copy_start = fs_perf_ticks();
+        uint32_t i = 0U;
+
+        /* Preserve the copy path for callers using a private buffer. */
+        while (i < expected_bytes &&
+               (((uintptr_t)(buffer + i) & 7U) != 0U)) {
+            buffer[i] = FS_STORAGE_STAGING[i];
+            i++;
+        }
+
+        const fs_copy_word_t *source_words =
+            (const fs_copy_word_t *)(const void *)(FS_STORAGE_STAGING + i);
+        fs_copy_word_t *destination_words =
+            (fs_copy_word_t *)(void *)(buffer + i);
+
+        uint32_t word_count =
+            (expected_bytes - i) / sizeof(fs_copy_word_t);
+
+        for (uint32_t word = 0U; word < word_count; word++) {
+            destination_words[word] = source_words[word];
+        }
+
+        i += word_count * sizeof(fs_copy_word_t);
+
+        for (; i < expected_bytes; i++) {
+            buffer[i] = FS_STORAGE_STAGING[i];
+        }
+
+        fs_perf_copy_ticks += fs_perf_ticks() - copy_start;
+    }
+    fs_perf_read_bytes += expected_bytes;
+
+    if (!fs_perf_reported &&
+        fs_perf_read_bytes >= 256ULL * 1024ULL * 1024ULL) {
+        fs_perf_reported = 1;
+        microkit_dbg_puts("INFINOS|PERF: FS IPC ms=");
+        microkit_dbg_put32(fs_perf_ms(fs_perf_ipc_ticks));
+        microkit_dbg_puts(" staging copy ms=");
+        microkit_dbg_put32(fs_perf_ms(fs_perf_copy_ticks));
+        microkit_dbg_puts(" bytes=");
+        microkit_dbg_put32((uint32_t)fs_perf_read_bytes);
+        microkit_dbg_puts("\n");
     }
 
     return 1;
@@ -266,12 +336,66 @@ static int storage_disk_write(
     return storage_transfer(INFINOS_STORAGE_OP_WRITE_SECTOR, sector);
 }
 
+static int storage_disk_write_many(
+    void *context,
+    uint32_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *buffer)
+{
+    (void)context;
+
+    if (buffer == NULL ||
+        sector_count == 0U ||
+        sector_count > INFINFS_DISK_MAX_READ_SECTORS) {
+        return 0;
+    }
+
+    uint32_t expected_bytes =
+        sector_count * INFINOS_STORAGE_SECTOR_SIZE;
+
+    if (buffer != FS_STORAGE_STAGING) {
+        for (uint32_t i = 0U; i < expected_bytes; i++) {
+            FS_STORAGE_STAGING[i] = buffer[i];
+        }
+    }
+
+    microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_STORAGE_OP_WRITE_SECTORS);
+    microkit_mr_set(2, first_sector);
+    microkit_mr_set(3, sector_count);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_STORAGE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_STORAGE_MSG,
+            INFINOS_STORAGE_READ_MANY_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_STORAGE_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINOS_STORAGE_STATUS_OK ||
+        microkit_mr_get(1) != expected_bytes) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: batch write failed; sector=");
+        microkit_dbg_put32(first_sector);
+        microkit_dbg_puts(" count=");
+        microkit_dbg_put32(sector_count);
+        microkit_dbg_puts("\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+
 static const infinfs_disk_io_t disk_io = {
     .context = NULL,
     .read = storage_disk_read,
     .write = storage_disk_write,
     .read_many = storage_disk_read_many,
-    .progress = filesystem_boot_progress
+    .batch_buffer = FS_STORAGE_STAGING,
+    .progress = filesystem_boot_progress,
+    .write_many = storage_disk_write_many
 };
 
 
