@@ -294,7 +294,8 @@ microkit_msginfo protected(microkit_channel ch,
 
         uint32_t init_status = object_store_ensure_persistent();
         if (init_status != INFINOS_OBJECT_STORE_STATUS_OK) {
-            return respond(init_status, 1);
+            microkit_mr_set(1, 101U);
+            return respond(init_status, 2);
         }
 
         infinos_object_id_t object_id;
@@ -302,7 +303,8 @@ microkit_msginfo protected(microkit_channel ch,
             staging_buffer, size, object_id);
 
         if (status != INFINOS_OBJECT_OK) {
-            return respond(object_store_protocol_status(status), 1);
+            microkit_mr_set(1, (uint32_t)status);
+            return respond(object_store_protocol_status(status), 2);
         }
 
         uint64_t words[INFINOS_OBJECT_STORE_ID_WORDS];
@@ -348,33 +350,50 @@ microkit_msginfo protected(microkit_channel ch,
             return respond(init_status, 1);
         }
 
-        const uint8_t *object_data = NULL;
-        size_t object_size = 0;
+        size_t object_size = 0U;
+        size_t staging_size = ch == 0U
+            ? INFINOS_OBJECT_STORE_STAGING_SIZE
+            : INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_SIZE;
 
-        infinos_object_status_t status = infinos_object_store_get(
-            object_id, &object_data, &object_size);
+        infinos_object_status_t status = infinos_object_store_read(
+            object_id, 0U, staging_buffer, staging_size, &object_size);
 
         if (status != INFINOS_OBJECT_OK) {
-            microkit_dbg_puts("INFINOS|OBJECT_STORE: GET object lookup failed\n");
+            microkit_dbg_puts("INFINOS|OBJECT_STORE: GET read failed\\n");
             return respond(object_store_protocol_status(status), 1);
         }
 
-        microkit_dbg_puts("INFINOS|OBJECT_STORE: GET object lookup successful\n");
-
-        if (object_size > (ch == 0U
-                ? INFINOS_OBJECT_STORE_STAGING_SIZE
-                : INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_SIZE)) {
-            return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
-        }
-
-        for (size_t i = 0; i < object_size; i++) {
-            staging_buffer[i] = object_data[i];
-        }
+        microkit_dbg_puts("INFINOS|OBJECT_STORE: GET read successful\\n");
 
         microkit_mr_set(0, INFINOS_OBJECT_STORE_STATUS_OK);
         microkit_mr_set(1, object_size);
         return microkit_msginfo_new(0,
             INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS);
+    }
+
+    if (operation == INFINOS_OBJECT_STORE_OP_GC) {
+        if (ch != INFINOS_OBJECT_STORE_FILESYSTEM_ENDPOINT ||
+            count != INFINOS_OBJECT_STORE_GC_REQUEST_WORDS) {
+            return respond(INFINOS_OBJECT_STORE_STATUS_DENIED, 1);
+        }
+
+        uint32_t live_count = (uint32_t)microkit_mr_get(2);
+        if (live_count > INFINOS_OBJECT_STORE_MAX_OBJECTS ||
+            live_count * INFINOS_SHA256_DIGEST_SIZE >
+                INFINOS_FILESYSTEM_OBJECT_STORE_STAGING_SIZE) {
+            return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
+        }
+
+        uint32_t init_status = object_store_ensure_persistent();
+        if (init_status != INFINOS_OBJECT_STORE_STATUS_OK) {
+            return respond(init_status, 1);
+        }
+
+        infinos_object_status_t status = infinos_object_store_collect(
+            (const infinos_object_id_t *)staging_buffer,
+            live_count);
+
+        return respond(object_store_protocol_status(status), 1);
     }
 
     return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);

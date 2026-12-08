@@ -89,4 +89,8 @@ infinfs_status_t infinfs_list(const char *path,
 infinfs_status_t infinfs_remove(const char *path);
 infinfs_status_t infinfs_rmdir(const char *path);
 
+infinfs_status_t infinfs_collect_object_ids(
+    uint8_t object_ids[INFINFS_MAX_NODES][INFINFS_OBJECT_ID_SIZE],
+    size_t *count);
+
 #endif

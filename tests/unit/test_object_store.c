@@ -85,6 +85,68 @@ static int fake_load(size_t slot, infinos_object_id_t id,
     return 1;
 }
 
+static infinos_object_id_t duplicate_scan_id;
+static size_t duplicate_scan_count = 2U;
+static const uint8_t duplicate_scan_payload[] =
+    "immutable InfinOS object";
+
+static int duplicate_scan_persist(
+    const infinos_object_id_t id,
+    const uint8_t *data,
+    size_t size)
+{
+    (void)id;
+    (void)data;
+    (void)size;
+    return 0;
+}
+
+static int duplicate_scan(
+    size_t index,
+    infinos_object_id_t id,
+    size_t *size)
+{
+    if (index >= duplicate_scan_count) {
+        return 0;
+    }
+
+    memcpy(id, duplicate_scan_id, sizeof(duplicate_scan_id));
+    *size = sizeof(duplicate_scan_payload) - 1U;
+    return 1;
+}
+
+static int duplicate_scan_read(
+    const infinos_object_id_t id,
+    size_t offset,
+    uint8_t *buffer,
+    size_t length)
+{
+    (void)id;
+
+    size_t size = sizeof(duplicate_scan_payload) - 1U;
+
+    if (offset > size || length > size - offset)
+        return -1;
+
+    memcpy(buffer, duplicate_scan_payload + offset, length);
+    return 0;
+}
+
+static int corrupted_scan_read(
+    const infinos_object_id_t id,
+    size_t offset,
+    uint8_t *buffer,
+    size_t length)
+{
+    int result = duplicate_scan_read(
+        id, offset, buffer, length);
+
+    if (result == 0 && offset == 0U && length > 0U)
+        buffer[0] ^= 0x01U;
+
+    return result;
+}
+
 int main(void)
 {
     int passed = 1;
@@ -216,7 +278,10 @@ int main(void)
     /* Persistent backend recovery and failure tests. */
     const infinos_object_store_persistence_t backend = {
         .persist = fake_persist,
-        .load = fake_load
+        .load = fake_load,
+        .remove = NULL,
+        .scan = NULL,
+        .read = NULL
     };
 
     memset(fake_objects, 0, sizeof(fake_objects));
@@ -290,6 +355,39 @@ int main(void)
     );
 
     fake_fail_load = 0;
+
+    const infinos_object_store_persistence_t duplicate_backend = {
+        .persist = duplicate_scan_persist,
+        .load = NULL,
+        .remove = NULL,
+        .scan = duplicate_scan,
+        .read = duplicate_scan_read
+    };
+
+    memcpy(duplicate_scan_id, id, sizeof(duplicate_scan_id));
+
+    passed &= check(
+        infinos_object_store_init_persistent(&duplicate_backend) ==
+            INFINOS_OBJECT_INTEGRITY_ERROR,
+        "reject duplicate IDs during persistent recovery"
+    );
+
+    duplicate_scan_count = 1U;
+
+    const infinos_object_store_persistence_t corrupted_backend = {
+        .persist = duplicate_scan_persist,
+        .load = NULL,
+        .remove = NULL,
+        .scan = duplicate_scan,
+        .read = corrupted_scan_read
+    };
+
+    passed &= check(
+        infinos_object_store_init_persistent(&corrupted_backend) ==
+            INFINOS_OBJECT_INTEGRITY_ERROR,
+        "reject corrupted payload during persistent recovery"
+    );
+
     infinos_object_store_init();
 
     return passed ? 0 : 1;

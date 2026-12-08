@@ -81,59 +81,104 @@ static void transform(uint32_t state[8], const uint8_t block[64])
     state[7] += h;
 }
 
+
+void infinos_sha256_init(infinos_sha256_context_t *context)
+{
+    if (context == NULL)
+        return;
+
+    context->state[0] = 0x6a09e667U;
+    context->state[1] = 0xbb67ae85U;
+    context->state[2] = 0x3c6ef372U;
+    context->state[3] = 0xa54ff53aU;
+    context->state[4] = 0x510e527fU;
+    context->state[5] = 0x9b05688cU;
+    context->state[6] = 0x1f83d9abU;
+    context->state[7] = 0x5be0cd19U;
+    context->total_bytes = 0U;
+    context->block_used = 0U;
+}
+
+void infinos_sha256_update(infinos_sha256_context_t *context,
+                           const void *data,
+                           size_t length)
+{
+    if (context == NULL || (length != 0U && data == NULL))
+        return;
+
+    const uint8_t *input = (const uint8_t *)data;
+    context->total_bytes += length;
+
+    if (context->block_used != 0U) {
+        size_t amount = 64U - context->block_used;
+        if (amount > length)
+            amount = length;
+
+        for (size_t i = 0; i < amount; ++i)
+            context->block[context->block_used + i] = input[i];
+
+        context->block_used += amount;
+        input += amount;
+        length -= amount;
+
+        if (context->block_used == 64U) {
+            transform(context->state, context->block);
+            context->block_used = 0U;
+        }
+    }
+
+    while (length >= 64U) {
+        transform(context->state, input);
+        input += 64U;
+        length -= 64U;
+    }
+
+    for (size_t i = 0; i < length; ++i)
+        context->block[i] = input[i];
+
+    context->block_used = length;
+}
+
+void infinos_sha256_final(infinos_sha256_context_t *context,
+                          uint8_t digest[INFINOS_SHA256_DIGEST_SIZE])
+{
+    if (context == NULL || digest == NULL)
+        return;
+
+    uint64_t bit_length = context->total_bytes * 8U;
+    size_t used = context->block_used;
+
+    context->block[used++] = 0x80U;
+
+    if (used > 56U) {
+        while (used < 64U)
+            context->block[used++] = 0U;
+        transform(context->state, context->block);
+        used = 0U;
+    }
+
+    while (used < 56U)
+        context->block[used++] = 0U;
+
+    for (unsigned i = 0; i < 8U; ++i)
+        context->block[63U - i] = (uint8_t)(bit_length >> (i * 8U));
+
+    transform(context->state, context->block);
+
+    for (unsigned i = 0; i < 8U; ++i) {
+        digest[i * 4U] = (uint8_t)(context->state[i] >> 24);
+        digest[i * 4U + 1U] = (uint8_t)(context->state[i] >> 16);
+        digest[i * 4U + 2U] = (uint8_t)(context->state[i] >> 8);
+        digest[i * 4U + 3U] = (uint8_t)context->state[i];
+    }
+}
+
 void infinos_sha256(const void *data,
                     size_t length,
                     uint8_t digest[INFINOS_SHA256_DIGEST_SIZE])
 {
-    const uint8_t *input = (const uint8_t *)data;
-
-    uint32_t state[8];
-    state[0] = 0x6a09e667U;
-    state[1] = 0xbb67ae85U;
-    state[2] = 0x3c6ef372U;
-    state[3] = 0xa54ff53aU;
-    state[4] = 0x510e527fU;
-    state[5] = 0x9b05688cU;
-    state[6] = 0x1f83d9abU;
-    state[7] = 0x5be0cd19U;
-
-    size_t remaining = length;
-
-    while (remaining >= 64U) {
-        transform(state, input);
-        input += 64U;
-        remaining -= 64U;
-    }
-
-    uint8_t tail[128];
-    for (size_t i = 0; i < sizeof(tail); ++i) {
-        tail[i] = 0;
-    }
-
-    for (size_t i = 0; i < remaining; ++i) {
-        tail[i] = input[i];
-    }
-
-    tail[remaining] = 0x80U;
-
-    size_t padded_length = (remaining < 56U) ? 64U : 128U;
-    uint64_t bit_length = (uint64_t)length * 8U;
-
-    for (unsigned i = 0; i < 8; ++i) {
-        tail[padded_length - 1U - i] =
-            (uint8_t)(bit_length >> (i * 8U));
-    }
-
-    transform(state, tail);
-
-    if (padded_length == 128U) {
-        transform(state, tail + 64U);
-    }
-
-    for (unsigned i = 0; i < 8; ++i) {
-        digest[i * 4U] = (uint8_t)(state[i] >> 24);
-        digest[i * 4U + 1U] = (uint8_t)(state[i] >> 16);
-        digest[i * 4U + 2U] = (uint8_t)(state[i] >> 8);
-        digest[i * 4U + 3U] = (uint8_t)state[i];
-    }
+    infinos_sha256_context_t context;
+    infinos_sha256_init(&context);
+    infinos_sha256_update(&context, data, length);
+    infinos_sha256_final(&context, digest);
 }

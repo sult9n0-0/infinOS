@@ -435,11 +435,16 @@ infinfs_status_t infinfs_lookup(
     if (nodes[index].type != INFINFS_FILE) {
         return INFINFS_IS_DIRECTORY;
     }
-    if (!nodes[index].has_object) {
+    if (!nodes[index].has_object && nodes[index].size != 0U) {
         return INFINFS_STORAGE_ERROR;
     }
 
-    memcpy(object_id, nodes[index].object_id, INFINFS_OBJECT_ID_SIZE);
+    if (nodes[index].has_object) {
+        memcpy(object_id, nodes[index].object_id, INFINFS_OBJECT_ID_SIZE);
+    } else {
+        memset(object_id, 0, INFINFS_OBJECT_ID_SIZE);
+    }
+
     *size = nodes[index].size;
     return INFINFS_OK;
 }
@@ -450,7 +455,7 @@ infinfs_status_t infinfs_read_authorized(
     const uint8_t expected_object_id[INFINFS_OBJECT_ID_SIZE],
     void *buffer, size_t capacity, size_t *size)
 {
-    if (size == NULL || expected_object_id == NULL || lease_id == 0U) {
+    if (size == NULL || expected_object_id == NULL) {
         return INFINFS_INVALID;
     }
 
@@ -462,13 +467,30 @@ infinfs_status_t infinfs_read_authorized(
         return INFINFS_IS_DIRECTORY;
     }
 
+    *size = nodes[index].size;
+
+    if (nodes[index].size == 0U) {
+        uint8_t zero_object_id[INFINFS_OBJECT_ID_SIZE] = {0};
+        const uint8_t *actual_id = nodes[index].has_object
+            ? nodes[index].object_id : zero_object_id;
+
+        if (memcmp(actual_id, expected_object_id,
+                   INFINFS_OBJECT_ID_SIZE) != 0) {
+            return INFINFS_STORAGE_ERROR;
+        }
+
+        return INFINFS_OK;
+    }
+
+    if (lease_id == 0U) {
+        return INFINFS_INVALID;
+    }
+
     if (!nodes[index].has_object ||
         memcmp(nodes[index].object_id, expected_object_id,
                INFINFS_OBJECT_ID_SIZE) != 0) {
         return INFINFS_STORAGE_ERROR;
     }
-
-    *size = nodes[index].size;
     if (capacity < nodes[index].size) {
         return INFINFS_BUFFER_SMALL;
     }
@@ -581,4 +603,44 @@ infinfs_status_t infinfs_remove(const char *path)
 infinfs_status_t infinfs_rmdir(const char *path)
 {
     return remove_node(path, INFINFS_DIRECTORY);
+}
+
+
+infinfs_status_t infinfs_collect_object_ids(
+    uint8_t object_ids[INFINFS_MAX_NODES][INFINFS_OBJECT_ID_SIZE],
+    size_t *count)
+{
+    if (object_ids == NULL || count == NULL) {
+        return INFINFS_INVALID;
+    }
+
+    *count = 0U;
+
+    for (uint32_t i = 0U; i < INFINFS_MAX_NODES; i++) {
+        if (!nodes[i].used ||
+            nodes[i].type != INFINFS_FILE ||
+            !nodes[i].has_object) {
+            continue;
+        }
+
+        int duplicate = 0;
+
+        for (size_t j = 0U; j < *count; j++) {
+            if (memcmp(object_ids[j], nodes[i].object_id,
+                       INFINFS_OBJECT_ID_SIZE) == 0) {
+                duplicate = 1;
+                break;
+            }
+        }
+
+        if (duplicate) {
+            continue;
+        }
+
+        memcpy(object_ids[*count], nodes[i].object_id,
+               INFINFS_OBJECT_ID_SIZE);
+        (*count)++;
+    }
+
+    return INFINFS_OK;
 }

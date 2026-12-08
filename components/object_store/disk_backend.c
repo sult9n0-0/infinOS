@@ -3,6 +3,7 @@
 
 #include "disk_backend.h"
 #include "disk_format.h"
+#include "disk_backend_v2.h"
 
 #define DISK_MAGIC 0x494F424AU
 #define DISK_VERSION 1U
@@ -145,6 +146,103 @@ static int load_slot(size_t slot,
     return 1;
 }
 
+
+static int scan_objects(size_t index,
+                        infinos_object_id_t object_id,
+                        size_t *size)
+{
+    size_t found = 0U;
+    uint8_t header[512];
+
+    if (object_id == NULL || size == NULL)
+        return -1;
+
+    for (size_t slot = 0;
+         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+        uint32_t object_size, sectors;
+
+        if (read_header(slot, header) != 0)
+            return -1;
+
+        if (all_zero(header, sizeof(header)))
+            continue;
+
+        if (!valid_header(header, &object_size, &sectors))
+            return -1;
+
+        if (found++ != index)
+            continue;
+
+        for (size_t i = 0; i < INFINOS_SHA256_DIGEST_SIZE; ++i)
+            object_id[i] = header[16U + i];
+
+        *size = object_size;
+        return 1;
+    }
+
+    return 0;
+}
+
+static int read_object(const infinos_object_id_t object_id,
+                       size_t offset,
+                       uint8_t *buffer,
+                       size_t length)
+{
+    uint8_t header[512];
+    uint32_t object_size, sectors;
+
+    if (object_id == NULL || (length != 0U && buffer == NULL))
+        return -1;
+
+    for (size_t slot = 0;
+         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+        if (read_header(slot, header) != 0)
+            return -1;
+
+        if (all_zero(header, sizeof(header)))
+            continue;
+
+        if (!valid_header(header, &object_size, &sectors))
+            return -1;
+
+        size_t i;
+        for (i = 0; i < INFINOS_SHA256_DIGEST_SIZE; ++i) {
+            if (header[16U + i] != object_id[i])
+                break;
+        }
+        if (i != INFINOS_SHA256_DIGEST_SIZE)
+            continue;
+
+        if (offset > object_size || length > object_size - offset)
+            return -1;
+
+        while (length != 0U) {
+            size_t sector_index = offset / 512U;
+            size_t sector_offset = offset % 512U;
+            size_t amount = 512U - sector_offset;
+            uint8_t sector[512];
+
+            if (amount > length)
+                amount = length;
+
+            if (sector_index >= sectors ||
+                disk_read(slot_sector(slot) + 1U + sector_index,
+                          sector) != 0)
+                return -1;
+
+            for (size_t j = 0; j < amount; ++j)
+                buffer[j] = sector[sector_offset + j];
+
+            buffer += amount;
+            offset += amount;
+            length -= amount;
+        }
+        return 0;
+    }
+
+    return -1;
+}
+
 static int persist_object(const infinos_object_id_t object_id,
                           const uint8_t *data,
                           size_t size)
@@ -167,7 +265,7 @@ static int persist_object(const infinos_object_id_t object_id,
          slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT;
          ++slot) {
         if (read_header(slot, header) != 0) {
-            return -1;
+            return -11;
         }
 
         if (all_zero(header, sizeof(header))) {
@@ -181,7 +279,7 @@ static int persist_object(const infinos_object_id_t object_id,
         uint32_t existing_sectors;
 
         if (!valid_header(header, &existing_size, &existing_sectors)) {
-            return -1;
+            return -12;
         }
 
         int same_id = 1;
@@ -245,7 +343,7 @@ static int persist_object(const infinos_object_id_t object_id,
 
         if (disk_write(slot_sector(free_slot) + 1U + i,
                        sector) != 0) {
-            return -1;
+            return -13;
         }
     }
 
@@ -266,7 +364,62 @@ static int persist_object(const infinos_object_id_t object_id,
     put_u32(header + DISK_CRC_OFFSET,
             crc32(header, DISK_CRC_OFFSET));
 
-    return disk_write(slot_sector(free_slot), header);
+    if (disk_write(slot_sector(free_slot), header) != 0) {
+        return -14;
+    }
+    return 0;
+}
+
+static int remove_object(
+    const infinos_object_id_t object_id)
+{
+    uint8_t header[512];
+
+    if (disk_read == NULL || disk_write == NULL ||
+        object_id == NULL) {
+        return -1;
+    }
+
+    for (size_t slot = 0;
+         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT;
+         ++slot) {
+        if (read_header(slot, header) != 0) {
+            return -1;
+        }
+
+        if (all_zero(header, sizeof(header))) {
+            continue;
+        }
+
+        uint32_t size;
+        uint32_t sectors;
+
+        if (!valid_header(header, &size, &sectors)) {
+            return -1;
+        }
+
+        int match = 1;
+        for (size_t i = 0; i < INFINOS_SHA256_DIGEST_SIZE; ++i) {
+            if (header[16U + i] != object_id[i]) {
+                match = 0;
+                break;
+            }
+        }
+
+        if (!match) {
+            continue;
+        }
+
+        /* Invalidate the commit header; payload is now unreachable. */
+        for (size_t i = 0; i < sizeof(header); ++i) {
+            header[i] = 0U;
+        }
+
+        return disk_write(slot_sector(slot), header) == 0 ? 0 : -1;
+    }
+
+    /* Already absent is safe and makes removal idempotent. */
+    return 0;
 }
 
 int infinos_object_store_disk_backend_init(
@@ -299,6 +452,12 @@ int infinos_object_store_disk_backend_init(
         return -1;
     }
 
+    if (infinfs_disk_object_store_extension_v2_validate(
+            superblock_sector)) {
+        return infinos_object_store_disk_backend_v2_init(
+            read_sector, write_sector, start_sector, persistence);
+    }
+
     if (!infinfs_disk_object_store_extension_validate(
             superblock_sector)) {
         return -1;
@@ -319,6 +478,9 @@ int infinos_object_store_disk_backend_init(
 
     persistence->persist = persist_object;
     persistence->load = load_slot;
+    persistence->remove = remove_object;
+    persistence->scan = scan_objects;
+    persistence->read = read_object;
 
     return 0;
 }

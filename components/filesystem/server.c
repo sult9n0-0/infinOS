@@ -63,17 +63,37 @@ static int storage_transfer(uint32_t operation, uint32_t sector)
             INFINOS_STORAGE_MSG,
             INFINOS_STORAGE_REQUEST_WORDS));
 
-    return microkit_msginfo_get_label(response) == 0 &&
-           microkit_msginfo_get_count(response) ==
-               INFINOS_STORAGE_RESPONSE_WORDS &&
-           microkit_mr_get(0) == INFINOS_STORAGE_STATUS_OK &&
-           microkit_mr_get(1) == INFINOS_STORAGE_SECTOR_SIZE;
+    uint32_t label = microkit_msginfo_get_label(response);
+    uint32_t count = microkit_msginfo_get_count(response);
+    uint32_t status = (uint32_t)microkit_mr_get(0);
+    uint32_t bytes = (uint32_t)microkit_mr_get(1);
+
+    if (label != 0 ||
+        count != INFINOS_STORAGE_RESPONSE_WORDS ||
+        status != INFINOS_STORAGE_STATUS_OK ||
+        bytes != INFINOS_STORAGE_SECTOR_SIZE) {
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: sector transfer failed op=");
+        microkit_dbg_put32(operation);
+        microkit_dbg_puts(" sector=");
+        microkit_dbg_put32(sector);
+        microkit_dbg_puts(" label=");
+        microkit_dbg_put32(label);
+        microkit_dbg_puts(" words=");
+        microkit_dbg_put32(count);
+        microkit_dbg_puts(" status=");
+        microkit_dbg_put32(status);
+        microkit_dbg_puts(" bytes=");
+        microkit_dbg_put32(bytes);
+        microkit_dbg_puts("\n");
+
+        return 0;
+    }
+
+    return 1;
 }
 
-/*
- * Request disk write authorization from the Storage service.
- * Only this InfinFS endpoint is permitted to change the mode.
- */
 static int storage_set_write_mode(uint32_t mode)
 {
     microkit_mr_set(0, INFINOS_STORAGE_PROTOCOL_VERSION);
@@ -467,6 +487,8 @@ static infinfs_restore_node_t filesystem_stats_snapshot[INFINFS_MAX_NODES];
 static infinfs_restore_node_t metadata_before[INFINFS_MAX_NODES];
 static infinfs_restore_node_t metadata_after[INFINFS_MAX_NODES];
 
+static infinfs_status_t object_store_collect(void);
+
 static infinfs_status_t filesystem_mutation_begin(void)
 {
     if (!filesystem_disk_mounted) {
@@ -492,6 +514,12 @@ static infinfs_status_t filesystem_mutation_finish(
             "namespace rolled back\\n");
 
         return INFINFS_STORAGE_ERROR;
+    }
+
+    infinfs_status_t gc_status = object_store_collect();
+    if (gc_status != INFINFS_OK) {
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: Object Store GC deferred\\n");
     }
 
     return INFINFS_OK;
@@ -596,9 +624,31 @@ static infinfs_status_t object_store_put(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS));
 
-    if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) !=
-            INFINOS_OBJECT_STORE_PUT_RESPONSE_WORDS) {
+    if (microkit_msginfo_get_label(response) != 0) {
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    seL4_Uint8 response_count = microkit_msginfo_get_count(response);
+
+    if (response_count == 2U) {
+        uint32_t protocol_status = (uint32_t)microkit_mr_get(0);
+
+        switch (protocol_status) {
+        case INFINOS_OBJECT_STORE_STATUS_INVALID:
+            return INFINFS_INVALID;
+
+        case INFINOS_OBJECT_STORE_STATUS_CAPACITY:
+            return INFINFS_NO_SPACE;
+
+        case INFINOS_OBJECT_STORE_STATUS_INTEGRITY:
+        case INFINOS_OBJECT_STORE_STATUS_IO:
+        case INFINOS_OBJECT_STORE_STATUS_DENIED:
+        default:
+            return INFINFS_STORAGE_ERROR;
+        }
+    }
+
+    if (response_count != INFINOS_OBJECT_STORE_PUT_RESPONSE_WORDS) {
         return INFINFS_STORAGE_ERROR;
     }
 
@@ -692,6 +742,43 @@ static infinfs_status_t object_store_get(
     }
 
     *size = actual_size;
+    return INFINFS_OK;
+}
+
+static infinfs_status_t object_store_collect(void)
+{
+    uint8_t live_ids[INFINFS_MAX_NODES][INFINFS_OBJECT_ID_SIZE];
+    size_t live_count = 0U;
+
+    if (infinfs_collect_object_ids(live_ids, &live_count) != INFINFS_OK ||
+        live_count > INFINFS_MAX_NODES) {
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    for (size_t i = 0; i < live_count; ++i) {
+        for (size_t j = 0; j < INFINFS_OBJECT_ID_SIZE; ++j) {
+            FS_OBJECT_STAGING[
+                i * INFINFS_OBJECT_ID_SIZE + j] = live_ids[i][j];
+        }
+    }
+
+    microkit_mr_set(0, INFINOS_OBJECT_STORE_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINOS_OBJECT_STORE_OP_GC);
+    microkit_mr_set(2, live_count);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINOS_OBJECT_STORE_CHANNEL,
+        microkit_msginfo_new(
+            INFINOS_OBJECT_STORE_MSG,
+            INFINOS_OBJECT_STORE_GC_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != 1U ||
+        (uint32_t)microkit_mr_get(0) !=
+            INFINOS_OBJECT_STORE_STATUS_OK) {
+        return INFINFS_STORAGE_ERROR;
+    }
+
     return INFINFS_OK;
 }
 
@@ -1338,11 +1425,22 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         status = infinfs_write(
             path, FS_CONTROL_STAGING + path_length, data_length);
 
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: object write status=");
+        microkit_dbg_put32((uint32_t)status);
+        microkit_dbg_puts("\n");
+
         status = filesystem_mutation_finish(status);
+
+        microkit_dbg_puts(
+            "INFINOS|FILESYSTEM: commit status=");
+        microkit_dbg_put32((uint32_t)status);
+        microkit_dbg_puts("\n");
 
         return respond(
             protocol_status(status),
-            status == INFINFS_OK ? (uint32_t)data_length : 0U);
+            status == INFINFS_OK ? (uint32_t)data_length :
+                                   (uint32_t)status);
     }
 
     return respond(INFINFS_STATUS_INVALID, 0U);

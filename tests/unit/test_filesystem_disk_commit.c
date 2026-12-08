@@ -97,6 +97,29 @@ int main(void)
         entries[0].type == INFINFS_FILE,
         "recover committed directory and file");
 
+    uint8_t v2_sector[INFINFS_DISK_SECTOR_SIZE];
+    uint8_t expected_extension[24];
+
+    failures += !check(
+        disk_read(&disk, INFINFS_DISK_SUPERBLOCK_SECTOR, v2_sector) &&
+        infinfs_disk_object_store_extension_v2_encode(v2_sector) &&
+        disk_write(&disk, INFINFS_DISK_SUPERBLOCK_SECTOR, v2_sector),
+        "prepare V2 extension");
+
+    memcpy(expected_extension, v2_sector + 48U,
+           sizeof(expected_extension));
+
+    failures += !check(
+        infinfs_disk_commit(&disk, snapshot) == INFINFS_OK,
+        "commit filesystem metadata with V2 extension");
+
+    failures += !check(
+        disk_read(&disk, INFINFS_DISK_SUPERBLOCK_SECTOR, v2_sector) &&
+        memcmp(v2_sector + 48U, expected_extension,
+               sizeof(expected_extension)) == 0 &&
+        infinfs_disk_object_store_extension_v2_validate(v2_sector),
+        "preserve V2 extension across filesystem commit");
+
     /*
      * Inject failure into the first metadata sector.
      * The superblock must remain invalid.

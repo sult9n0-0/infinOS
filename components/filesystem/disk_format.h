@@ -11,6 +11,7 @@
 #define INFINFS_DISK_EXTENSION_OFFSET       48U
 #define INFINFS_DISK_EXTENSION_MAGIC        0x494E4F53U
 #define INFINFS_DISK_EXTENSION_VERSION      1U
+#define INFINFS_DISK_EXTENSION_V2_VERSION 2U
 #define INFINFS_DISK_EXTENSION_CRC_OFFSET   68U
 
 #define INFINFS_DISK_SECTOR_SIZE         512U
@@ -95,6 +96,12 @@ int infinfs_disk_object_store_extension_encode(
     uint8_t sector[INFINFS_DISK_SECTOR_SIZE]);
 
 int infinfs_disk_object_store_extension_validate(
+    const uint8_t sector[INFINFS_DISK_SECTOR_SIZE]);
+
+int infinfs_disk_object_store_extension_v2_encode(
+    uint8_t sector[INFINFS_DISK_SECTOR_SIZE]);
+
+int infinfs_disk_object_store_extension_v2_validate(
     const uint8_t sector[INFINFS_DISK_SECTOR_SIZE]);
 
 uint32_t infinfs_disk_crc32(

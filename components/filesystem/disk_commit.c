@@ -98,11 +98,49 @@ infinfs_status_t infinfs_disk_commit(
     const infinfs_restore_node_t snapshot[INFINFS_MAX_NODES])
 {
     uint8_t sector[INFINFS_DISK_SECTOR_SIZE];
+    uint8_t existing_sector[INFINFS_DISK_SECTOR_SIZE];
+    uint8_t extension[24];
     infinfs_disk_superblock_t superblock;
+    infinfs_disk_superblock_t existing_superblock;
+    int preserve_extension = 0;
 
     if (disk == 0 || disk->read == 0 || disk->write == 0 ||
         !valid_snapshot(snapshot)) {
         return INFINFS_INVALID;
+    }
+
+    /*
+     * Preserve the existing Object Store extension before invalidation.
+     */
+    if (!disk->read(
+            disk->context,
+            INFINFS_DISK_SUPERBLOCK_SECTOR,
+            existing_sector)) {
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    int blank_volume = 1;
+    for (uint32_t i = 0U; i < sizeof(existing_sector); i++) {
+        if (existing_sector[i] != 0U) {
+            blank_volume = 0;
+            break;
+        }
+    }
+
+    if (!blank_volume) {
+        if (!infinfs_disk_superblock_decode(
+                existing_sector, &existing_superblock) ||
+            (!infinfs_disk_object_store_extension_validate(
+                 existing_sector) &&
+             !infinfs_disk_object_store_extension_v2_validate(
+                 existing_sector))) {
+            return INFINFS_STORAGE_ERROR;
+        }
+
+        for (uint32_t i = 0U; i < sizeof(extension); i++) {
+            extension[i] = existing_sector[48U + i];
+        }
+        preserve_extension = 1;
     }
 
     /*
@@ -141,8 +179,15 @@ infinfs_status_t infinfs_disk_commit(
     /* Publish a valid superblock only after metadata is complete. */
     infinfs_disk_superblock_init(&superblock);
 
-    if (!infinfs_disk_superblock_encode(&superblock, sector) ||
-        !infinfs_disk_object_store_extension_encode(sector)) {
+    if (!infinfs_disk_superblock_encode(&superblock, sector)) {
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    if (preserve_extension) {
+        for (uint32_t i = 0U; i < sizeof(extension); i++) {
+            sector[48U + i] = extension[i];
+        }
+    } else if (!infinfs_disk_object_store_extension_encode(sector)) {
         return INFINFS_STORAGE_ERROR;
     }
 

@@ -110,6 +110,36 @@ int main(void)
         "create file");
 
     passed &= check(
+        infinfs_create("/home/user/empty.txt") == INFINFS_OK,
+        "create empty file");
+
+    memset(object_id, 0xA5, sizeof(object_id));
+    size = 99U;
+
+    passed &= check(
+        infinfs_lookup("/home/user/empty.txt", object_id, &size) ==
+            INFINFS_OK &&
+        size == 0U,
+        "lookup empty file");
+
+    uint8_t zero_id[INFINFS_OBJECT_ID_SIZE] = {0};
+
+    passed &= check(
+        memcmp(object_id, zero_id, sizeof(zero_id)) == 0,
+        "empty file has zero object ID");
+
+    passed &= check(
+        infinfs_read_authorized(
+            "/home/user/empty.txt", 0U, zero_id,
+            buffer, sizeof(buffer), &size) == INFINFS_OK &&
+        size == 0U,
+        "read empty file without object lease");
+
+    passed &= check(
+        infinfs_remove("/home/user/empty.txt") == INFINFS_OK,
+        "remove empty test file");
+
+    passed &= check(
         infinfs_write("/home/user/readme.txt",
                       content, sizeof(content)) == INFINFS_OK,
         "write file contents");

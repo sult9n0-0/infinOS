@@ -53,6 +53,18 @@ int main(void)
     memcpy(sector, original, sizeof(sector));
 
     failures += !check(
+        infinfs_disk_object_store_extension_v2_encode(sector) &&
+        infinfs_disk_object_store_extension_v2_validate(sector),
+        "encode and validate scalable object-store reservation");
+
+    sector[60] ^= 1U;
+    failures += !check(
+        !infinfs_disk_object_store_extension_v2_validate(sector),
+        "reject corrupted v2 object-store reservation");
+
+    memcpy(sector, original, sizeof(sector));
+
+    failures += !check(
         infinfs_disk_crc32((const uint8_t *)"123456789", 9U)
             == 0xCBF43926U,
         "CRC32 standard test vector");

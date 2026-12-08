@@ -44,7 +44,24 @@ uintptr_t virtio_keyboard_queue_paddr;
 static char uart_input[UART_INPUT_SIZE];
 static size_t uart_input_length;
 
+/* UART text editor state. */
+#define EDITOR_BUFFER_SIZE INFINFS_MAX_FILE_SIZE
+
+static struct {
+    int active;
+    int modified;
+    char path[INFINFS_PATH_MAX];
+    char text[EDITOR_BUFFER_SIZE];
+    size_t length;
+    size_t cursor;
+    unsigned int escape_state;
+    int swallow_lf;
+    int exit_armed;
+    int graphical;
+} editor;
+
 static int uart_upload_active;
+static int wasm_staging_busy;
 static size_t uart_upload_path_length;
 static size_t uart_upload_size;
 static size_t uart_upload_received;
@@ -651,10 +668,10 @@ static int test_object_store(void)
             INFINOS_MONITOR_OP_VALIDATE_LEASE,
             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid label\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: invalid label\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid label\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: invalid label\n");
 
     if (monitor_malformed_request(
             INFINOS_MONITOR_MSG,
@@ -662,10 +679,10 @@ static int test_object_store(void)
             INFINOS_MONITOR_OP_VALIDATE_LEASE,
             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid version\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: invalid version\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid version\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: invalid version\n");
 
     if (monitor_malformed_request(
             INFINOS_MONITOR_MSG,
@@ -673,10 +690,10 @@ static int test_object_store(void)
             99U,
             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid operation\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: invalid operation\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid operation\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: invalid operation\n");
 
     if (monitor_malformed_request(
             INFINOS_MONITOR_MSG,
@@ -684,48 +701,48 @@ static int test_object_store(void)
             INFINOS_MONITOR_OP_VALIDATE_LEASE,
             INFINOS_MONITOR_VALIDATE_REQUEST_WORDS - 1U) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: short request\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: short request\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: short request\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: short request\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG + 1U,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION + 1U,
             INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_PUT,
             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS - 1U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_GET,
             INFINOS_OBJECT_STORE_GET_REQUEST_WORDS - 1U, 0U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
@@ -733,57 +750,57 @@ static int test_object_store(void)
             INFINOS_OBJECT_STORE_OP_PUT,
             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS,
             INFINOS_OBJECT_STORE_STAGING_SIZE + 1U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             99U, 2U, 0U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG + 1U,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid label\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid label\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION + 1U,
             INFINOS_OBJECT_STORE_OP_PUT, 3U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: invalid version\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: invalid version\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_PUT,
             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS - 1U, 16U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short PUT\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: short PUT\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             INFINOS_OBJECT_STORE_OP_GET,
             INFINOS_OBJECT_STORE_GET_REQUEST_WORDS - 1U, 0U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: short GET\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: short GET\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
@@ -791,19 +808,19 @@ static int test_object_store(void)
             INFINOS_OBJECT_STORE_OP_PUT,
             INFINOS_OBJECT_STORE_PUT_REQUEST_WORDS,
             INFINOS_OBJECT_STORE_STAGING_SIZE + 1U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: oversized PUT\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: oversized PUT\n");
 
     if (!object_store_expect_invalid(
             INFINOS_OBJECT_STORE_MSG,
             INFINOS_OBJECT_STORE_PROTOCOL_VERSION,
             99U, 2U, 0U)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: FAIL: unknown operation\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: unknown operation\n");
 
     static const uint8_t sample[] = {
         'I', 'n', 'f', 'i', 'n', 'O', 'S', 0,
@@ -835,7 +852,7 @@ static int test_object_store(void)
             expected_object_id,
             INFINOS_MONITOR_COUNTER_HZ * 5U,
             &recovery_lease_id)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: recovery authorization\n");
         return 0;
     }
@@ -859,7 +876,7 @@ static int test_object_store(void)
                              INFINOS_OBJECT_STORE_GET_REQUEST_WORDS));
 
     if (microkit_msginfo_get_label(recovery_response) != 0) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: recovery GET label\n");
         return 0;
     }
@@ -871,29 +888,29 @@ static int test_object_store(void)
     if (recovery_status == INFINOS_OBJECT_STORE_STATUS_OK) {
         if (recovery_count != INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
             microkit_mr_get(1) != sizeof(sample)) {
-            microkit_dbg_puts(
+            uart_puts(
                 "INFINOS|OBJECT_STORE_TEST: FAIL: recovered size\n");
             return 0;
         }
 
         for (size_t i = 0; i < sizeof(sample); i++) {
             if (OBJECT_STORE_STAGING[i] != sample[i]) {
-                microkit_dbg_puts(
+                uart_puts(
                     "INFINOS|OBJECT_STORE_TEST: FAIL: recovered content\n");
                 return 0;
             }
         }
 
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: RECOVERY PASS: existing object verified\n");
     } else if (recovery_status == INFINOS_OBJECT_STORE_STATUS_NOT_FOUND) {
         if (recovery_count != 1U) {
-            microkit_dbg_puts(
+            uart_puts(
                 "INFINOS|OBJECT_STORE_TEST: FAIL: NOT_FOUND response shape\n");
             return 0;
         }
 
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: first boot; object not found\n");
 
         for (size_t i = 0; i < sizeof(sample); i++) {
@@ -913,7 +930,7 @@ static int test_object_store(void)
             microkit_msginfo_get_count(put_response) !=
                 INFINOS_OBJECT_STORE_PUT_RESPONSE_WORDS ||
             microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK) {
-            microkit_dbg_puts(
+            uart_puts(
                 "INFINOS|OBJECT_STORE_TEST: FAIL: initial PUT\n");
             return 0;
         }
@@ -921,25 +938,30 @@ static int test_object_store(void)
         for (size_t i = 0; i < INFINOS_OBJECT_STORE_ID_WORDS; i++) {
             if (microkit_mr_get((seL4_Uint8)(i + 1U)) !=
                 published_object_id[i]) {
-                microkit_dbg_puts(
+                uart_puts(
                     "INFINOS|OBJECT_STORE_TEST: FAIL: unexpected object ID\n");
                 return 0;
             }
         }
 
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: initial object persisted\n");
     } else {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: unexpected recovery status\n");
-        microkit_dbg_put32(recovery_status);
+        uart_puts("INFINOS|OBJECT_STORE_TEST: recovery status="); uart_put_u64(recovery_status); uart_puts("\n");
         return 0;
     }
 
-    if (monitor_revoke_raw(
-            recovery_lease_id, published_object_id) !=
-        INFINOS_MONITOR_STATUS_OK) {
-        microkit_dbg_puts(
+    uint32_t revoke_status = monitor_revoke_raw(
+        recovery_lease_id, published_object_id);
+
+    uart_puts("INFINOS|MONITOR_TEST: recovery revoke status=");
+    uart_put_u64(revoke_status);
+    uart_puts("\n");
+
+    if (revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: recovery lease cleanup\n");
         return 0;
     }
@@ -952,36 +974,36 @@ static int test_object_store(void)
             published_object_id, 0U,
             INFINOS_MONITOR_COUNTER_HZ) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: invalid permissions\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: invalid permissions\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: invalid permissions\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: invalid permissions\n");
 
     if (monitor_authorize_raw(
             zero_object_id, INFINOS_MONITOR_PERMISSION_READ,
             INFINOS_MONITOR_COUNTER_HZ) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: zero object ID\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: zero object ID\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: zero object ID\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: zero object ID\n");
 
     if (monitor_authorize_raw(
             published_object_id, INFINOS_MONITOR_PERMISSION_READ,
             0U) != INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: zero duration\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: zero duration\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: zero duration\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: zero duration\n");
 
     if (monitor_authorize_raw(
             published_object_id, INFINOS_MONITOR_PERMISSION_READ,
             INFINOS_MONITOR_MAX_LEASE_TICKS + 1U) !=
         INFINOS_MONITOR_STATUS_INVALID) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: excessive duration\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: excessive duration\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: excessive duration\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: excessive duration\n");
 
     uint64_t capacity_lease_ids[INFINOS_MONITOR_MAX_LEASES];
     uint32_t capacity_lease_count = 0U;
@@ -992,12 +1014,12 @@ static int test_object_store(void)
 
         if (status != INFINOS_MONITOR_STATUS_OK ||
             capacity_lease_ids[i] == 0U) {
-            microkit_dbg_puts(
+            uart_puts(
                 "INFINOS|MONITOR_TEST: FAIL: lease allocation index=");
             microkit_dbg_put32(i);
-            microkit_dbg_puts(" status=");
+            uart_puts(" status=");
             microkit_dbg_put32(status);
-            microkit_dbg_puts("\n");
+            uart_puts("\n");
 
             for (uint32_t j = 0U; j < capacity_lease_count; j++) {
                 (void)monitor_revoke_raw(
@@ -1011,14 +1033,14 @@ static int test_object_store(void)
 
     if (monitor_authorize_capture(published_object_id, NULL) !=
         INFINOS_MONITOR_STATUS_DENIED) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: lease table capacity\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: lease table capacity\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: lease table capacity\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: lease table capacity\n");
 
     if (monitor_revoke_raw(capacity_lease_ids[0], published_object_id) !=
         INFINOS_MONITOR_STATUS_OK) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity revoke\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: capacity revoke\n");
         return 0;
     }
 
@@ -1027,28 +1049,28 @@ static int test_object_store(void)
             published_object_id, &replacement_lease_id) !=
             INFINOS_MONITOR_STATUS_OK ||
         replacement_lease_id == 0U) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity slot reuse\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: capacity slot reuse\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: revoked slot reused\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: revoked slot reused\n");
 
     for (uint32_t i = 1; i < INFINOS_MONITOR_MAX_LEASES; i++) {
         if (monitor_revoke_raw(capacity_lease_ids[i], published_object_id) !=
             INFINOS_MONITOR_STATUS_OK) {
-            microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: capacity cleanup\n");
+            uart_puts("INFINOS|MONITOR_TEST: FAIL: capacity cleanup\n");
             return 0;
         }
     }
     if (monitor_revoke_raw(replacement_lease_id, published_object_id) !=
         INFINOS_MONITOR_STATUS_OK) {
-        microkit_dbg_puts("INFINOS|MONITOR_TEST: FAIL: replacement cleanup\n");
+        uart_puts("INFINOS|MONITOR_TEST: FAIL: replacement cleanup\n");
         return 0;
     }
 
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: PASS: capacity cleanup\n");
+    uart_puts("INFINOS|MONITOR_TEST: PASS: capacity cleanup\n");
 
     if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: authorize published object\n");
         return 0;
     }
@@ -1061,22 +1083,22 @@ static int test_object_store(void)
 
     if (monitor_validate(mismatched_id) !=
         INFINOS_MONITOR_STATUS_DENIED) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: object mismatch denial\n");
         return 0;
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|MONITOR_TEST: PASS: object mismatch denied\n");
 
     if (monitor_validate(published_object_id) !=
         INFINOS_MONITOR_STATUS_OK) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: valid lease\n");
         return 0;
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|MONITOR_TEST: PASS: valid lease\n");
 
     uint64_t revoked_lease_id = published_lease_id;
@@ -1085,75 +1107,75 @@ static int test_object_store(void)
         INFINOS_MONITOR_STATUS_OK ||
         monitor_validate(published_object_id) !=
             INFINOS_MONITOR_STATUS_NOT_FOUND) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: lease revocation\n");
         return 0;
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|MONITOR_TEST: PASS: lease revoked\n");
 
     if (!object_store_expect_denied(
             revoked_lease_id, published_object_id, sizeof(sample))) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: revoked lease denial\n");
         return 0;
     }
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: revoked lease denied; staging unchanged\n");
 
     if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ * 5U)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: reauthorize after revoke\n");
         return 0;
     }
 
     if (!monitor_authorize_published_object(INFINOS_MONITOR_COUNTER_HZ)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: short lease authorization\n");
         return 0;
     }
 
     uint64_t expired_lease_id = published_lease_id;
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: waiting for expiry\n");
+    uart_puts("INFINOS|MONITOR_TEST: waiting for expiry\n");
     wait_monitor_ticks(INFINOS_MONITOR_COUNTER_HZ + 1000U);
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: expiry wait finished\n");
+    uart_puts("INFINOS|MONITOR_TEST: expiry wait finished\n");
 
     if (monitor_validate(published_object_id) !=
         INFINOS_MONITOR_STATUS_EXPIRED) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: lease expiry\n");
         return 0;
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|MONITOR_TEST: PASS: lease expired\n");
 
     if (!object_store_expect_denied(
             expired_lease_id, published_object_id, sizeof(sample))) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: expired lease denial\n");
         return 0;
     }
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: expired lease denied; staging unchanged\n");
 
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: renewing after expiry\n");
+    uart_puts("INFINOS|MONITOR_TEST: renewing after expiry\n");
     if (!monitor_authorize_published_object(
             INFINOS_MONITOR_COUNTER_HZ * 5U)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|MONITOR_TEST: FAIL: renew after expiry\n");
         return 0;
     }
-    microkit_dbg_puts("INFINOS|MONITOR_TEST: renewal completed\n");
+    uart_puts("INFINOS|MONITOR_TEST: renewal completed\n");
 
     if (!object_store_expect_denied(
             0U, published_object_id, sizeof(sample))) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: zero lease denial\n");
         return 0;
     }
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: zero lease denied; staging unchanged\n");
 
     uint64_t forged_lease_id =
@@ -1161,14 +1183,14 @@ static int test_object_store(void)
 
     if (!object_store_expect_denied(
             forged_lease_id, published_object_id, sizeof(sample))) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: forged lease denial\n");
         return 0;
     }
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: forged lease denied; staging unchanged\n");
 
-    microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: PASS: zero and forged lease denied\n");
+    uart_puts("INFINOS|OBJECT_STORE_TEST: PASS: zero and forged lease denied\n");
 
     /* Clear staging to prove GET repopulates it. */
     for (size_t i = 0; i < sizeof(sample); i++) {
@@ -1193,7 +1215,7 @@ static int test_object_store(void)
             INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
         microkit_mr_get(0) != INFINOS_OBJECT_STORE_STATUS_OK ||
         microkit_mr_get(1) != sizeof(sample)) {
-        microkit_dbg_puts("INFINOS|OBJECT_STORE_TEST: GET response label/count/status/size = ");
+        uart_puts("INFINOS|OBJECT_STORE_TEST: GET response label/count/status/size = ");
         microkit_dbg_put32(microkit_msginfo_get_label(get_response));
         microkit_dbg_put32(microkit_msginfo_get_count(get_response));
         microkit_dbg_put32((uint32_t)microkit_mr_get(0));
@@ -1203,36 +1225,36 @@ static int test_object_store(void)
 
     for (size_t i = 0; i < sizeof(sample); i++) {
         if (OBJECT_STORE_STAGING[i] != sample[i]) {
-            microkit_dbg_puts(
+            uart_puts(
                 "INFINOS|OBJECT_STORE_TEST: FAIL: GET data mismatch offset=");
             microkit_dbg_put32((uint32_t)i);
-            microkit_dbg_puts(" expected=");
+            uart_puts(" expected=");
             microkit_dbg_put32(sample[i]);
-            microkit_dbg_puts(" actual=");
+            uart_puts(" actual=");
             microkit_dbg_put32(OBJECT_STORE_STAGING[i]);
-            microkit_dbg_puts("\n");
+            uart_puts("\n");
             return 0;
         }
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: GET data matches published object\n");
 
     if (!monitor_authorize_published_object(
             INFINOS_MONITOR_MAX_LEASE_TICKS)) {
-        microkit_dbg_puts(
+        uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: final lease authorization; lease id=");
         microkit_dbg_put32((uint32_t)(published_lease_id >> 32));
         microkit_dbg_put32((uint32_t)published_lease_id);
-        microkit_dbg_puts("\n");
+        uart_puts("\n");
         return 0;
     }
 
-    microkit_dbg_puts(
+    uart_puts(
         "INFINOS|OBJECT_STORE_TEST: PASS: final lease authorized; lease id=");
     microkit_dbg_put32((uint32_t)(published_lease_id >> 32));
         microkit_dbg_put32((uint32_t)published_lease_id);
-    microkit_dbg_puts("\n");
+    uart_puts("\n");
     return 1;
 }
 
@@ -2530,6 +2552,8 @@ static void console_history_load(size_t position)
 }
 
 static int console_left_shift;
+static int console_left_ctrl;
+static int console_right_ctrl;
 static int console_right_shift;
 static int console_caps;
 
@@ -2792,6 +2816,638 @@ static int command_fs_cat(const char *path, int graphical)
     return 1;
 }
 
+
+
+static void editor_fb_text(uint32_t x, uint32_t y,
+                           const char *text, uint32_t foreground,
+                           uint32_t background)
+{
+    while (*text != '\0' && x + 16U <= RAMFB_WIDTH) {
+        ramfb_draw_char_large(x, y, (unsigned char)*text,
+                              foreground, background);
+        x += 16U;
+        text++;
+    }
+}
+
+static void editor_redraw(void)
+{
+    if (editor.graphical) {
+        const uint32_t columns = 62U;
+        const uint32_t line_height = 24U;
+        size_t row = 0U;
+        size_t col = 0U;
+
+        ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+        ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, 48U, FB_PANEL);
+        ramfb_fill_rect(0U, 704U, RAMFB_WIDTH, 64U, FB_PANEL);
+
+        editor_fb_text(16U, 16U, "INFINOS EDITOR", FB_CYAN, FB_PANEL);
+        editor_fb_text(240U, 16U, editor.path, FB_WHITE, FB_PANEL);
+        editor_fb_text(800U, 16U,
+                       editor.modified ? "[+]" : "[saved]",
+                       editor.modified ? FB_GREEN : FB_MUTED,
+                       FB_PANEL);
+
+        for (size_t i = 0U; i <= editor.length; i++) {
+            int at_cursor = (i == editor.cursor);
+            char c = (i < editor.length) ? editor.text[i] : ' ';
+
+            if (at_cursor) {
+                ramfb_draw_char_large(16U + (uint32_t)col * 16U,
+                                      64U + (uint32_t)row * line_height,
+                                      (unsigned char)c, FB_BG, FB_CYAN);
+            } else if (i < editor.length && c != '\n') {
+                if (row < 26U) {
+                    ramfb_draw_char_large(
+                        16U + (uint32_t)col * 16U,
+                        64U + (uint32_t)row * line_height,
+                        (unsigned char)c, FB_WHITE, FB_BG);
+                }
+            }
+
+            if (i == editor.length)
+                break;
+
+            if (c == '\n') {
+                row++;
+                col = 0U;
+            } else {
+                col++;
+                if (col >= columns) {
+                    row++;
+                    col = 0U;
+                }
+            }
+        }
+
+        editor_fb_text(16U, 720U,
+                       "Ctrl+O: Save       Ctrl+X: Exit",
+                       FB_WHITE, FB_PANEL);
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+
+    size_t row = 1U;
+    size_t col = 1U;
+
+    uart_puts("\033[2J\033[H");
+    uart_puts(" INFINOS EDITOR | ");
+    uart_puts(editor.path);
+    uart_puts(editor.modified ? " [+]\r\n" : " [saved]\r\n");
+    uart_puts("----------------------------------------\r\n");
+
+    for (size_t i = 0U; i < editor.length; i++) {
+        char c = editor.text[i];
+
+        if (i == editor.cursor) {
+            /* Cursor is positioned after rendering below. */
+        }
+
+        uart_putc(c);
+
+        if (c == '\n') {
+            row++;
+            col = 1U;
+        } else {
+            col++;
+        }
+    }
+
+    if (editor.cursor == editor.length) {
+        /* Cursor at end of file. */
+    } else {
+        row = 1U;
+        col = 1U;
+        for (size_t i = 0U; i < editor.cursor; i++) {
+            if (editor.text[i] == '\n') {
+                row++;
+                col = 1U;
+            } else {
+                col++;
+            }
+        }
+    }
+
+    uart_puts("\r\n\n----------------------------------------\r\n");
+    uart_puts("Enter: newline  Backspace: delete  Arrows: move\r\n");
+    uart_puts("Ctrl+O: save     Ctrl+X: exit\r\n");
+
+    uart_puts("\033[");
+    uart_put_u64(row + 2U);
+    uart_putc(';');
+    uart_put_u64(col);
+    uart_putc('H');
+}
+
+static int editor_save(void)
+{
+    size_t path_length = 0U;
+
+    while (editor.path[path_length] != '\0')
+        path_length++;
+
+    if (path_length == 0U ||
+        path_length >= INFINFS_PATH_MAX ||
+        editor.length > INFINFS_CONTROL_STAGING_SIZE - path_length) {
+        if (!editor.graphical)
+            uart_puts("\r\nEditor: file too large to save\r\n");
+        return 0;
+    }
+
+    for (size_t i = 0U; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)editor.path[i];
+
+    for (size_t i = 0U; i < editor.length; i++)
+        FILESYSTEM_CONTROL_STAGING[path_length + i] =
+            (uint8_t)editor.text[i];
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_WRITE);
+    microkit_mr_set(2, path_length);
+    microkit_mr_set(3, editor.length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_WRITE_REQUEST_WORDS));
+
+    uint32_t save_status = (uint32_t)microkit_mr_get(0);
+    uint32_t save_length = (uint32_t)microkit_mr_get(1);
+    uint32_t save_label = microkit_msginfo_get_label(response);
+    uint32_t save_count = microkit_msginfo_get_count(response);
+
+    if (save_label != 0U ||
+        save_count != INFINFS_RESPONSE_WORDS ||
+        save_status != INFINFS_STATUS_OK ||
+        save_length != editor.length) {
+        uart_puts("\r\nEDITOR SAVE DEBUG: label=");
+        uart_put_u64(save_label);
+        uart_puts(" count=");
+        uart_put_u64(save_count);
+        uart_puts(" status=");
+        uart_put_u64(save_status);
+        uart_puts(" length=");
+        uart_put_u64(save_length);
+        uart_puts(" expected=");
+        uart_put_u64((uint32_t)editor.length);
+        uart_puts("\r\n");
+        uart_puts("EDITOR SAVE: filesystem returned status=");
+        uart_put_u64(save_status);
+        uart_puts("\r\n");
+        return 0;
+    }
+
+    editor.modified = 0;
+    editor.exit_armed = 0;
+    if (!editor.graphical)
+        uart_puts("\r\nEditor: saved\r\n");
+    return 1;
+}
+
+static int editor_insert_char(char c)
+{
+    if (editor.length >= EDITOR_BUFFER_SIZE)
+        return 0;
+
+    for (size_t i = editor.length; i > editor.cursor; i--)
+        editor.text[i] = editor.text[i - 1U];
+
+    editor.text[editor.cursor++] = c;
+    editor.length++;
+    editor.modified = 1;
+    editor.exit_armed = 0;
+    return 1;
+}
+
+static void editor_handle_key(char c)
+{
+    if (c == '\n' && editor.swallow_lf) {
+        editor.swallow_lf = 0;
+        return;
+    }
+    editor.swallow_lf = (c == '\r');
+
+    if (editor.escape_state == 1U) {
+        editor.escape_state = (c == '[') ? 2U : 0U;
+        return;
+    }
+
+    if (editor.escape_state == 2U) {
+        editor.escape_state = 0U;
+    editor.swallow_lf = 0;
+
+        if (c == 'D' && editor.cursor > 0U)
+            editor.cursor--;
+        else if (c == 'C' && editor.cursor < editor.length)
+            editor.cursor++;
+        else if (c == 'A' || c == 'B') {
+            size_t column = 0U;
+            size_t start = editor.cursor;
+
+            while (start > 0U && editor.text[start - 1U] != '\n') {
+                start--;
+                column++;
+            }
+
+            if (c == 'A' && start > 0U) {
+                size_t previous = start - 1U;
+                while (previous > 0U &&
+                       editor.text[previous - 1U] != '\n')
+                    previous--;
+
+                size_t previous_length = start - previous - 1U;
+                editor.cursor = previous +
+                    (column < previous_length ? column : previous_length);
+            } else if (c == 'B') {
+                size_t next = editor.cursor;
+                while (next < editor.length &&
+                       editor.text[next] != '\n')
+                    next++;
+
+                if (next < editor.length) {
+                    next++;
+                    size_t next_end = next;
+                    while (next_end < editor.length &&
+                           editor.text[next_end] != '\n')
+                        next_end++;
+
+                    size_t next_length = next_end - next;
+                    editor.cursor = next +
+                        (column < next_length ? column : next_length);
+                }
+            }
+        }
+
+        editor_redraw();
+        return;
+    }
+
+    if ((unsigned char)c == 27U) {
+        editor.escape_state = 1U;
+        return;
+    }
+
+    if (c == 15) { /* Ctrl+O */
+        (void)editor_save();
+        editor_redraw();
+        return;
+    }
+
+    if (c == 24) { /* Ctrl+X */
+        if (editor.modified && !editor.exit_armed) {
+            if (!editor.graphical)
+                uart_puts("\r\nUnsaved changes! Ctrl+X again to discard.\r\n");
+            editor.exit_armed = 1;
+            editor_redraw();
+            return;
+        }
+
+        editor.active = 0;
+        if (editor.graphical) {
+            editor.graphical = 0;
+            console_cursor_x = 16U;
+            console_cursor_y = 16U;
+            ramfb_fill_rect(0U, 0U, RAMFB_WIDTH, RAMFB_HEIGHT, FB_BG);
+            console_prompt();
+        } else {
+            uart_puts("\033[2J\033[HEditor closed.\r\ninfinos> ");
+        }
+        return;
+    }
+
+    if (c == 8 || c == 127) {
+        if (editor.cursor > 0U) {
+            for (size_t i = editor.cursor - 1U;
+                 i + 1U < editor.length; i++)
+                editor.text[i] = editor.text[i + 1U];
+
+            editor.cursor--;
+            editor.length--;
+            editor.modified = 1;
+            editor.exit_armed = 0;
+        }
+    } else if (c == '\t') {
+        for (size_t i = 0U; i < 4U; i++) {
+            if (!editor_insert_char(' '))
+                break;
+        }
+    } else if (c == '\r' || c == '\n') {
+        size_t line_start = editor.cursor;
+        while (line_start > 0U &&
+               editor.text[line_start - 1U] != '\n')
+            line_start--;
+
+        size_t indent_end = line_start;
+        while (indent_end < editor.cursor &&
+               (editor.text[indent_end] == ' ' ||
+                editor.text[indent_end] == '\t'))
+            indent_end++;
+
+        size_t base_indent = indent_end - line_start;
+
+        size_t previous = editor.cursor;
+        while (previous > line_start &&
+               (editor.text[previous - 1U] == ' ' ||
+                editor.text[previous - 1U] == '\t'))
+            previous--;
+
+        int after_open_brace =
+            previous > line_start &&
+            editor.text[previous - 1U] == '{';
+
+        size_t next = editor.cursor;
+        while (next < editor.length &&
+               (editor.text[next] == ' ' ||
+                editor.text[next] == '\t'))
+            next++;
+
+        int before_close_brace =
+            next < editor.length && editor.text[next] == '}';
+
+        size_t indent = base_indent;
+        if (after_open_brace)
+            indent += 4U;
+        if (before_close_brace && indent >= 4U)
+            indent -= 4U;
+
+        if (editor_insert_char('\n')) {
+            for (size_t i = 0U; i < indent; i++) {
+                if (!editor_insert_char(' '))
+                    break;
+            }
+
+            /* Between an empty brace pair, create the closing line too. */
+            if (after_open_brace && before_close_brace) {
+                if (editor_insert_char('\n')) {
+                    for (size_t i = 0U; i < base_indent; i++) {
+                        if (!editor_insert_char(' '))
+                            break;
+                    }
+                }
+                editor.cursor -= base_indent + 1U;
+            }
+        }
+    } else if (c == '}' && editor.length < EDITOR_BUFFER_SIZE) {
+        size_t line_start = editor.cursor;
+        while (line_start > 0U &&
+               editor.text[line_start - 1U] != '\n')
+            line_start--;
+
+        size_t whitespace = 0U;
+        size_t scan = editor.cursor;
+        while (scan > line_start &&
+               (editor.text[scan - 1U] == ' ' ||
+                editor.text[scan - 1U] == '\t')) {
+            scan--;
+            whitespace++;
+        }
+
+        if (scan == line_start && whitespace > 0U) {
+            size_t remove = whitespace < 4U ? whitespace : 4U;
+
+            for (size_t i = 0U; i < remove; i++) {
+                for (size_t j = editor.cursor - 1U;
+                     j + 1U < editor.length; j++)
+                    editor.text[j] = editor.text[j + 1U];
+
+                editor.cursor--;
+                editor.length--;
+            }
+            editor.modified = 1;
+            editor.exit_armed = 0;
+        }
+
+        (void)editor_insert_char('}');
+    } else if (c >= 32 && c <= 126) {
+        (void)editor_insert_char(c);
+    }
+
+    editor_redraw();
+}
+
+static int editor_open(const char *path, int graphical)
+{
+    size_t path_length = 0U;
+    while (path[path_length] != '\0')
+        path_length++;
+
+    if (path_length == 0U || path_length >= INFINFS_PATH_MAX) {
+        command_puts(graphical, "edit: invalid path\n");
+        return 1;
+    }
+
+    for (size_t i = 0U; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        command_puts(graphical, "edit: file not found; use touch first\n");
+        return 1;
+    }
+
+    size_t file_size = (size_t)microkit_mr_get(1);
+    if (file_size > EDITOR_BUFFER_SIZE ||
+        file_size > INFINFS_CONTROL_STAGING_SIZE) {
+        command_puts(graphical, "edit: file exceeds editor capacity\n");
+        return 1;
+    }
+
+    uint64_t object_words[INFINFS_OBJECT_ID_WORDS];
+    uint8_t object_id[32];
+
+    for (size_t i = 0U; i < INFINFS_OBJECT_ID_WORDS; i++) {
+        object_words[i] = microkit_mr_get((seL4_Uint8)(i + 2U));
+        for (size_t j = 0U; j < 8U; j++)
+            object_id[i * 8U + j] =
+                (uint8_t)(object_words[i] >> (j * 8U));
+    }
+
+    uint64_t lease_id = 0U;
+    if (file_size != 0U &&
+        !monitor_authorize_object(
+            object_id, INFINOS_MONITOR_MAX_LEASE_TICKS, &lease_id)) {
+        command_puts(graphical, "edit: Monitor authorization denied\n");
+        return 1;
+    }
+
+    for (size_t i = 0U; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    FILESYSTEM_CONTROL_STAGING[path_length] = '\0';
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_READ);
+    microkit_mr_set(2, lease_id);
+    for (size_t i = 0U; i < INFINFS_OBJECT_ID_WORDS; i++)
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_words[i]);
+
+    response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
+
+    int read_ok =
+        microkit_msginfo_get_label(response) == 0 &&
+        microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+        microkit_mr_get(0) == INFINFS_STATUS_OK &&
+        microkit_mr_get(1) == file_size;
+
+    uint32_t revoke_status = INFINOS_MONITOR_STATUS_OK;
+    if (lease_id != 0U) {
+        revoke_status = monitor_revoke_raw(lease_id, object_words);
+    }
+
+    if (!read_ok || revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        command_puts(graphical, "edit: authorized read or lease cleanup failed\n");
+        return 1;
+    }
+
+    for (size_t i = 0U; i < file_size; i++)
+        editor.text[i] = (char)FILESYSTEM_CONTROL_STAGING[i];
+
+    for (size_t i = 0U; i < path_length; i++)
+        editor.path[i] = path[i];
+    editor.path[path_length] = '\0';
+
+    editor.length = file_size;
+    editor.cursor = 0U;
+    editor.modified = 0;
+    editor.exit_armed = 0;
+    editor.escape_state = 0U;
+    editor.graphical = (graphical != 0);
+    editor.active = 1;
+
+    editor_redraw();
+    return 1;
+}
+
+static int command_fs_run(const char *path, int graphical)
+{
+    size_t path_length = 0U;
+
+    while (path[path_length] != '\0')
+        path_length++;
+
+    if (path_length == 0U || path_length >= INFINFS_PATH_MAX) {
+        command_puts(graphical, "run: invalid path\n");
+        return 1;
+    }
+
+    if (wasm_staging_busy) {
+        command_puts(graphical, "run: WASM staging is busy\n");
+        return 1;
+    }
+
+    for (size_t i = 0; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_length);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK) {
+        command_puts(graphical, "run: file lookup failed\n");
+        return 1;
+    }
+
+    size_t file_size = (size_t)microkit_mr_get(1);
+
+    if (file_size < 4U ||
+        file_size > INFINOS_WASM_MODULE_MAX_SIZE ||
+        file_size > INFINFS_MAX_FILE_SIZE) {
+        command_puts(graphical, "run: invalid WASM module size\n");
+        return 1;
+    }
+
+    uint64_t object_words[INFINFS_OBJECT_ID_WORDS];
+    uint8_t object_id[32];
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++) {
+        object_words[i] = microkit_mr_get((seL4_Uint8)(i + 2U));
+
+        for (size_t j = 0; j < 8U; j++) {
+            object_id[i * 8U + j] =
+                (uint8_t)(object_words[i] >> (j * 8U));
+        }
+    }
+
+    uint64_t lease_id = 0U;
+
+    if (!monitor_authorize_object(
+            object_id, INFINOS_MONITOR_MAX_LEASE_TICKS, &lease_id)) {
+        command_puts(graphical, "run: Monitor authorization denied\n");
+        return 1;
+    }
+
+    for (size_t i = 0; i < path_length; i++)
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+    FILESYSTEM_CONTROL_STAGING[path_length] = '\0';
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_READ);
+    microkit_mr_set(2, lease_id);
+
+    for (size_t i = 0; i < INFINFS_OBJECT_ID_WORDS; i++)
+        microkit_mr_set((seL4_Uint8)(i + 3U), object_words[i]);
+
+    response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_READ_REQUEST_WORDS));
+
+    uint32_t read_status =
+        (microkit_msginfo_get_label(response) == 0 &&
+         microkit_msginfo_get_count(response) == INFINFS_RESPONSE_WORDS &&
+         microkit_mr_get(0) == INFINFS_STATUS_OK &&
+         microkit_mr_get(1) == file_size);
+
+    uint32_t revoke_status =
+        monitor_revoke_raw(lease_id, object_words);
+
+    if (!read_status) {
+        command_puts(graphical, "run: authorized read failed\n");
+        return 1;
+    }
+
+    if (revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        command_puts(graphical, "run: Monitor lease cleanup failed\n");
+        return 1;
+    }
+
+    for (size_t i = 0; i < file_size; i++)
+        WASM_CONTROL_STAGING[i] = FILESYSTEM_CONTROL_STAGING[i];
+
+    volatile uint32_t *size_ptr =
+        (volatile uint32_t *)(uintptr_t)(
+            INFINOS_WASM_CONTROL_STAGING_ADDRESS +
+            INFINOS_WASM_MODULE_SIZE_OFFSET);
+
+    *size_ptr = (uint32_t)file_size;
+
+    __asm__ volatile("dmb sy" ::: "memory");
+
+    wasm_staging_busy = 1;
+    microkit_notify(INFINOS_WASM_CONTROL_NOTIFY_CHANNEL);
+
+    command_puts(graphical, "run: WASM module submitted\n");
+    return 1;
+}
+
 static int command_filesystem_dispatch(
     const char *input, int graphical)
 {
@@ -2826,9 +3482,12 @@ static int command_filesystem_dispatch(
     int is_write = command_matches(command, "write");
     int is_upload = command_matches(command, "upload");
     int is_cat = command_matches(command, "cat");
+    int is_run = command_matches(command, "run");
+    int is_edit = command_matches(command, "edit");
 
     if (!is_ls && !is_mkdir && !is_rmdir && !is_touch &&
-        !is_rm && !is_write && !is_upload && !is_cat)
+        !is_rm && !is_write && !is_upload && !is_cat && !is_run &&
+        !is_edit)
         return 0;
 
     while (*cursor == ' ' || *cursor == '\t')
@@ -2963,6 +3622,12 @@ static int command_filesystem_dispatch(
         command_puts(graphical, "Too many arguments\n");
         return 1;
     }
+
+    if (is_edit)
+        return editor_open(path, graphical);
+
+    if (is_run)
+        return command_fs_run(path, graphical);
 
     if (is_cat)
         return command_fs_cat(path, graphical);
@@ -3175,7 +3840,7 @@ static void command_dispatch(const char *input, int graphical)
     if (command_matches(input, "help")) {
         command_puts(graphical,
             "Commands: help ps mem storage sysinfo version clear "
-            "uptime shutdown reboot exit ls mkdir rmdir touch rm write cat\n");
+            "uptime shutdown reboot exit ls mkdir rmdir touch rm write cat run\n");
     } else if (command_matches(input, "top")) {
         if (framebuffer_vaddr != 0U)
             top_enter();
@@ -3453,6 +4118,16 @@ static void console_key(uint16_t code, uint32_t value)
         return;
     }
 
+    if (code == 29U) {
+        console_left_ctrl = (value != 0U);
+        return;
+    }
+
+    if (code == 97U) {
+        console_right_ctrl = (value != 0U);
+        return;
+    }
+
     if (value == 0U)
         return;
 
@@ -3481,6 +4156,42 @@ static void console_key(uint16_t code, uint32_t value)
             if (code == 21U) key = 'y';
             recovery_handle_key(key != 0 ? key : 0x01);
         }
+        return;
+    }
+
+    if (editor.active && editor.graphical) {
+        int ctrl = console_left_ctrl || console_right_ctrl;
+
+        if (ctrl && code == 24U) {
+            editor_handle_key(15);
+        } else if (ctrl && code == 45U) {
+            editor_handle_key(24);
+        } else if (code == 103U || code == 108U ||
+                   code == 105U || code == 106U) {
+            char direction = code == 103U ? 'A' :
+                             code == 108U ? 'B' :
+                             code == 105U ? 'D' : 'C';
+            editor_handle_key(27);
+            editor_handle_key('[');
+            editor_handle_key(direction);
+        } else if (code == 14U) {
+            editor_handle_key(127);
+        } else if (code == 28U) {
+            editor_handle_key('\n');
+        } else {
+            unsigned char key = 0U;
+            if (code < sizeof(normal)) {
+                int letter = normal[code] >= 'a' &&
+                             normal[code] <= 'z';
+                int shift = console_left_shift || console_right_shift;
+                int use_shift = letter ? (shift ^ console_caps) : shift;
+                key = (unsigned char)(use_shift ? shifted[code] : normal[code]);
+            }
+            if (key != 0U)
+                editor_handle_key((char)key);
+        }
+
+        __asm__ volatile("dsb sy" ::: "memory");
         return;
     }
 
@@ -3548,7 +4259,8 @@ static void console_key(uint16_t code, uint32_t value)
 
         console_input_length = 0U;
         console_input[0] = 0;
-        console_prompt();
+        if (!editor.active)
+            console_prompt();
         __asm__ volatile("dsb sy" ::: "memory");
         return;
     }
@@ -4544,6 +5256,13 @@ void notified(microkit_channel ch)
         return;
     }
 
+    if (ch == INFINOS_WASM_CONTROL_NOTIFY_CHANNEL) {
+        wasm_staging_busy = 0;
+        microkit_dbg_puts(
+            "INFINOS|CONTROL: WASM staging released\n");
+        return;
+    }
+
     if (ch != 4U) {
         microkit_dbg_puts("INFINOS|CONTROL: unexpected notification\n");
         return;
@@ -4577,6 +5296,11 @@ void notified(microkit_channel ch)
 
         if (recovery_prompt_active) {
             recovery_handle_key(c);
+            continue;
+        }
+
+        if (editor.active) {
+            editor_handle_key(c);
             continue;
         }
 
