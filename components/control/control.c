@@ -44,6 +44,11 @@ uintptr_t virtio_keyboard_queue_paddr;
 static char uart_input[UART_INPUT_SIZE];
 static size_t uart_input_length;
 
+static int uart_upload_active;
+static size_t uart_upload_path_length;
+static size_t uart_upload_size;
+static size_t uart_upload_received;
+
 #define UART_IFLS 0x034
 #define UART_FR_TXFF (1U << 5)
 #define UART_INT_RT (1U << 6)
@@ -1862,7 +1867,7 @@ static int fwcfg_probe(void)
 
 
 #define FWCFG_DMA_BUFFER_OFFSET 0x100U
-#define FWCFG_DMA_BUFFER_SIZE   0xF00U
+#define FWCFG_DMA_BUFFER_SIZE   0x1000U
 #define FWCFG_FILE_DIR          0x0019U
 #define FWCFG_DMA_SELECT        0x08U
 #define FWCFG_DMA_READ          0x02U
@@ -2819,10 +2824,11 @@ static int command_filesystem_dispatch(
     int is_touch = command_matches(command, "touch");
     int is_rm = command_matches(command, "rm");
     int is_write = command_matches(command, "write");
+    int is_upload = command_matches(command, "upload");
     int is_cat = command_matches(command, "cat");
 
     if (!is_ls && !is_mkdir && !is_rmdir && !is_touch &&
-        !is_rm && !is_write && !is_cat)
+        !is_rm && !is_write && !is_upload && !is_cat)
         return 0;
 
     while (*cursor == ' ' || *cursor == '\t')
@@ -2855,6 +2861,57 @@ static int command_filesystem_dispatch(
 
     while (*cursor == ' ' || *cursor == '\t')
         cursor++;
+
+    if (is_upload) {
+        if (graphical) {
+            command_puts(graphical,
+                "upload: UART console only\n");
+            return 1;
+        }
+
+        if (*cursor < '0' || *cursor > '9') {
+            command_puts(graphical,
+                "Usage: upload /path SIZE\n");
+            return 1;
+        }
+
+        size_t upload_size = 0U;
+
+        while (*cursor >= '0' && *cursor <= '9') {
+            size_t digit = (size_t)(*cursor - '0');
+
+            if (upload_size >
+                (INFINFS_MAX_FILE_SIZE - digit) / 10U) {
+                command_puts(graphical,
+                    "upload: maximum size is 4096 bytes\n");
+                return 1;
+            }
+
+            upload_size = upload_size * 10U + digit;
+            cursor++;
+        }
+
+        while (*cursor == ' ' || *cursor == '\t')
+            cursor++;
+
+        if (*cursor != '\0' || upload_size == 0U ||
+            upload_size > INFINFS_CONTROL_STAGING_SIZE - path_length) {
+            command_puts(graphical,
+                "upload: invalid size or arguments\n");
+            return 1;
+        }
+
+        for (size_t i = 0U; i < path_length; i++)
+            FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+
+        uart_upload_path_length = path_length;
+        uart_upload_size = upload_size;
+        uart_upload_received = 0U;
+        uart_upload_active = 1;
+
+        command_puts(graphical, "UPLOAD READY\n");
+        return 1;
+    }
 
     if (is_write) {
         if (*cursor != '"') {
@@ -3657,6 +3714,178 @@ static void fwcfg_ramfb_directory_probe(void)
 }
 
 
+static void fwcfg_import_file(void)
+{
+    volatile uint8_t *buffer =
+        (volatile uint8_t *)(fwcfg_dma_vaddr +
+                             FWCFG_DMA_BUFFER_OFFSET);
+
+    uint16_t data_selector = 0U;
+    uint16_t path_selector = 0U;
+    uint32_t data_size = 0U;
+    uint32_t path_size = 0U;
+    int found_data = 0;
+    int found_path = 0;
+
+    if (fwcfg_dma_vaddr == 0U || fwcfg_dma_paddr == 0U) {
+        return;
+    }
+
+    if (!fwcfg_dma_transfer(FWCFG_FILE_DIR, FWCFG_DMA_READ, 4U)) {
+        uart_puts("FWCFG_UPLOAD: directory read failed\r\n");
+        return;
+    }
+
+    uint32_t count = fwcfg_load_be32(buffer);
+
+    if (count > ((FWCFG_DMA_BUFFER_SIZE - 4U) / 64U)) {
+        uart_puts("FWCFG_UPLOAD: invalid directory size\r\n");
+        return;
+    }
+
+    size_t directory_size = 4U + ((size_t)count * 64U);
+
+    if (!fwcfg_dma_transfer(FWCFG_FILE_DIR, FWCFG_DMA_READ,
+                            directory_size)) {
+        uart_puts("FWCFG_UPLOAD: directory DMA failed\r\n");
+        return;
+    }
+
+    for (uint32_t i = 0U; i < count; i++) {
+        volatile uint8_t *entry =
+            buffer + 4U + ((size_t)i * 64U);
+        volatile uint8_t *name = entry + 8U;
+
+        if (fwcfg_name_is(name, "opt/infinos/upload-data")) {
+            data_size = fwcfg_load_be32(entry);
+            data_selector =
+                (uint16_t)(((uint16_t)entry[4] << 8) |
+                           (uint16_t)entry[5]);
+            found_data = 1;
+        } else if (fwcfg_name_is(name, "opt/infinos/upload-path")) {
+            path_size = fwcfg_load_be32(entry);
+            path_selector =
+                (uint16_t)(((uint16_t)entry[4] << 8) |
+                           (uint16_t)entry[5]);
+            found_path = 1;
+        }
+    }
+
+    /* No upload was requested: normal startup is silent. */
+    if (!found_data && !found_path) {
+        return;
+    }
+
+    if (!found_data && !found_path) {
+        return;
+    }
+
+    if (!found_data || !found_path ||
+        data_size == 0U || data_size > FWCFG_DMA_BUFFER_SIZE ||
+        data_size > INFINFS_MAX_FILE_SIZE ||
+        path_size == 0U || path_size > INFINFS_PATH_MAX) {
+        uart_puts("FWCFG_UPLOAD: missing entries or invalid sizes\r\n");
+        return;
+    }
+
+    char path[INFINFS_PATH_MAX];
+
+    if (!fwcfg_dma_transfer(path_selector, FWCFG_DMA_READ, path_size)) {
+        uart_puts("FWCFG_UPLOAD: path read failed\r\n");
+        return;
+    }
+
+    /* QEMU string entries may include a trailing NUL. */
+    if (buffer[path_size - 1U] == 0U) {
+        path_size--;
+    }
+
+    if (path_size == 0U || path_size >= INFINFS_PATH_MAX ||
+        buffer[0] != (uint8_t)'/') {
+        uart_puts("FWCFG_UPLOAD: invalid destination path\r\n");
+        return;
+    }
+
+    for (size_t i = 0U; i < path_size; i++) {
+        if (buffer[i] == 0U) {
+            uart_puts("FWCFG_UPLOAD: invalid path contents\r\n");
+            return;
+        }
+        path[i] = (char)buffer[i];
+    }
+    path[path_size] = '\0';
+
+    /* Never overwrite an existing destination. */
+    for (size_t i = 0U; i < path_size; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_LOOKUP);
+    microkit_mr_set(2, path_size);
+
+    microkit_msginfo lookup_response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_PATH_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(lookup_response) != 0 ||
+        microkit_msginfo_get_count(lookup_response) !=
+            INFINFS_LOOKUP_RESPONSE_WORDS) {
+        uart_puts("FWCFG_UPLOAD: destination lookup failed\r\n");
+        return;
+    }
+
+    uint32_t lookup_status = (uint32_t)microkit_mr_get(0);
+
+    if (lookup_status == INFINFS_STATUS_OK) {
+        uart_puts("FWCFG_UPLOAD: destination already exists; refusing overwrite\r\n");
+        return;
+    }
+
+    if (lookup_status != INFINFS_STATUS_NOT_FOUND) {
+        uart_puts("FWCFG_UPLOAD: destination lookup returned unexpected status\r\n");
+        return;
+    }
+
+    if (path_size + data_size > INFINFS_CONTROL_STAGING_SIZE) {
+        uart_puts("FWCFG_UPLOAD: staging limit exceeded\r\n");
+        return;
+    }
+
+    if (!fwcfg_dma_transfer(data_selector, FWCFG_DMA_READ, data_size)) {
+        uart_puts("FWCFG_UPLOAD: data read failed\r\n");
+        return;
+    }
+
+    for (size_t i = 0U; i < path_size; i++) {
+        FILESYSTEM_CONTROL_STAGING[i] = (uint8_t)path[i];
+    }
+
+    for (size_t i = 0U; i < data_size; i++) {
+        FILESYSTEM_CONTROL_STAGING[path_size + i] = buffer[i];
+    }
+
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_WRITE);
+    microkit_mr_set(2, path_size);
+    microkit_mr_set(3, data_size);
+
+    microkit_msginfo response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_WRITE_REQUEST_WORDS));
+
+    if (microkit_msginfo_get_label(response) != 0 ||
+        microkit_msginfo_get_count(response) != INFINFS_RESPONSE_WORDS ||
+        microkit_mr_get(0) != INFINFS_STATUS_OK ||
+        microkit_mr_get(1) != data_size) {
+        uart_puts("FWCFG_UPLOAD: filesystem write failed\r\n");
+        return;
+    }
+
+    uart_puts("FWCFG_UPLOAD: SUCCESS\r\n");
+}
+
+
 static int infinfs_path_request(uint32_t operation, const char *path)
 {
     size_t length = 0U;
@@ -4148,6 +4377,9 @@ void init(void)
             microkit_dbg_puts("INFINOS|INFINFS_TEST: FAIL\n");
         } else if (filesystem_ok == 2) {
             microkit_dbg_puts("INFINOS|INFINFS_TEST: SKIP\n");
+            fwcfg_import_file();
+        } else if (filesystem_ok == 1) {
+            fwcfg_import_file();
         }
     } else {
         microkit_dbg_puts(
@@ -4320,6 +4552,29 @@ void notified(microkit_channel ch)
     while ((*uart_reg(UART_FR) & UART_FR_RXFE) == 0U) {
         char c = (char)(*uart_reg(UART_DR) & 0xFFU);
 
+        if (uart_upload_active) {
+            FILESYSTEM_CONTROL_STAGING[
+                uart_upload_path_length + uart_upload_received
+            ] = (uint8_t)c;
+
+            uart_upload_received++;
+
+            if (uart_upload_received == uart_upload_size) {
+                uart_upload_active = 0;
+                uart_puts("UPLOAD RX COMPLETE\r\n");
+
+                (void)command_fs_write_buffer(
+                    uart_upload_path_length,
+                    uart_upload_size,
+                    0);
+
+                uart_puts("UPLOAD WRITE RETURNED\r\n");
+                uart_puts("UPLOAD DONE\r\ninfinos> ");
+            }
+
+            continue;
+        }
+
         if (recovery_prompt_active) {
             recovery_handle_key(c);
             continue;
@@ -4330,7 +4585,9 @@ void notified(microkit_channel ch)
             uart_input[uart_input_length] = '\0';
             command_dispatch(uart_input, 0);
             uart_input_length = 0U;
-            uart_puts("infinos> ");
+
+            if (!uart_upload_active)
+                uart_puts("infinos> ");
         } else if (c == 8 || c == 127) {
             if (uart_input_length > 0U) {
                 uart_input_length--;

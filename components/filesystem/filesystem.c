@@ -388,7 +388,14 @@ infinfs_status_t infinfs_write(
 
     int index = resolve(path);
     if (index < 0) {
-        return INFINFS_NOT_FOUND;
+        infinfs_status_t create_status = infinfs_create(path);
+        if (create_status != INFINFS_OK) {
+            return create_status;
+        }
+        index = resolve(path);
+        if (index < 0) {
+            return INFINFS_NOT_FOUND;
+        }
     }
     if (nodes[index].type != INFINFS_FILE) {
         return INFINFS_IS_DIRECTORY;
