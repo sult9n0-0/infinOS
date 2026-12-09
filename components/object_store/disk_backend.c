@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "disk_backend.h"
 #include "disk_format.h"
@@ -181,6 +182,61 @@ static int scan_objects(size_t index,
     }
 
     return 0;
+}
+
+static infinos_object_status_t disk_verify_object(
+    const infinos_object_id_t object_id)
+{
+    if (object_id == NULL)
+        return INFINOS_OBJECT_INVALID;
+    if (disk_read == NULL)
+        return INFINOS_OBJECT_IO_ERROR;
+
+    uint8_t header[512];
+    uint8_t sector[512];
+    uint8_t digest[INFINOS_SHA256_DIGEST_SIZE];
+
+    for (size_t slot = 0U;
+         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+        uint32_t object_size, sectors;
+
+        if (read_header(slot, header) != 0)
+            return INFINOS_OBJECT_IO_ERROR;
+
+        if (all_zero(header, sizeof(header)))
+            continue;
+
+        if (!valid_header(header, &object_size, &sectors))
+            return INFINOS_OBJECT_INTEGRITY_ERROR;
+
+        if (memcmp(header + 16U, object_id,
+                   INFINOS_SHA256_DIGEST_SIZE) != 0)
+            continue;
+
+        infinos_sha256_context_t hash;
+        infinos_sha256_init(&hash);
+
+        size_t remaining = object_size;
+
+        for (uint32_t i = 0U; i < sectors; ++i) {
+            if (disk_read(slot_sector(slot) + 1U + i, sector) != 0)
+                return INFINOS_OBJECT_IO_ERROR;
+
+            size_t amount = remaining < sizeof(sector)
+                ? remaining : sizeof(sector);
+
+            infinos_sha256_update(&hash, sector, amount);
+            remaining -= amount;
+        }
+
+        infinos_sha256_final(&hash, digest);
+
+        return memcmp(digest, object_id, sizeof(digest)) == 0
+            ? INFINOS_OBJECT_OK
+            : INFINOS_OBJECT_INTEGRITY_ERROR;
+    }
+
+    return INFINOS_OBJECT_NOT_FOUND;
 }
 
 static int read_object(const infinos_object_id_t object_id,
@@ -480,7 +536,9 @@ int infinos_object_store_disk_backend_init(
     persistence->load = load_slot;
     persistence->remove = remove_object;
     persistence->scan = scan_objects;
+    persistence->scan_next = NULL;
     persistence->read = read_object;
+    persistence->verify = disk_verify_object;
 
     return 0;
 }

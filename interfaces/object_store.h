@@ -44,10 +44,23 @@ typedef struct {
                 infinos_object_id_t object_id,
                 size_t *size);
 
+    /*
+     * Optional physical-sector iterator.
+     * cursor is caller-owned and advances past each returned extent.
+     * Returns 1 = found, 0 = end, -1 = error.
+     */
+    int (*scan_next)(uint32_t *sector_cursor,
+                     infinos_object_id_t object_id,
+                     size_t *size);
+
     int (*read)(const infinos_object_id_t object_id,
                 size_t offset,
                 uint8_t *buffer,
                 size_t length);
+
+    /* Optional direct, full-object integrity verification. */
+    infinos_object_status_t (*verify)(
+        const infinos_object_id_t object_id);
 } infinos_object_store_persistence_t;
 
 /*
@@ -82,7 +95,8 @@ infinos_object_store_remove(const infinos_object_id_t object_id);
 
 infinos_object_status_t
 infinos_object_store_collect(
-    const infinos_object_id_t *live_ids, size_t live_count);
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms);
 
 infinos_object_status_t
 infinos_object_store_verify(const infinos_object_id_t object_id);

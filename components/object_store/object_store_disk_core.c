@@ -4,6 +4,22 @@ static infinos_object_store_persistence_t persistence;
 static int persistence_enabled;
 static int persistence_failed;
 
+static uint64_t object_store_perf_ticks(void)
+{
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+    return ticks;
+}
+
+static uint32_t object_store_perf_ms(uint64_t ticks)
+{
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency == 0U
+        ? 0U
+        : (uint32_t)((ticks * 1000ULL) / frequency);
+}
+
 static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t size)
 {
     for (size_t i = 0; i < size; ++i)
@@ -15,24 +31,29 @@ static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t size)
 /* 1 = found, 0 = absent, -1 = backend error. */
 static int find_object(const uint8_t *id, size_t *size_out)
 {
-    for (size_t index = 0; ; ++index) {
+    size_t index = 0U;
+    uint32_t cursor = 0U;
+
+    for (;;) {
         uint8_t candidate[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan(index, candidate, &size);
+        int result = persistence.scan_next != NULL
+            ? persistence.scan_next(&cursor, candidate, &size)
+            : persistence.scan(index, candidate, &size);
 
-        if (result == 0)
-            return 0;
+        if (result == 0) return 0;
         if (result != 1 || size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE)
             return -1;
 
         if (bytes_equal(candidate, id, INFINOS_SHA256_DIGEST_SIZE)) {
-            if (size_out != NULL)
-                *size_out = size;
+            if (size_out != NULL) *size_out = size;
             return 1;
         }
 
-        if (index == SIZE_MAX)
-            return -1;
+        if (persistence.scan_next == NULL) {
+            if (index == SIZE_MAX) return -1;
+            ++index;
+        }
     }
 }
 
@@ -42,7 +63,9 @@ void infinos_object_store_init(void)
     persistence.load = NULL;
     persistence.remove = NULL;
     persistence.scan = NULL;
+    persistence.scan_next = NULL;
     persistence.read = NULL;
+    persistence.verify = NULL;
     persistence_enabled = 0;
     persistence_failed = 0;
 }
@@ -52,7 +75,8 @@ infinos_object_store_init_persistent(
     const infinos_object_store_persistence_t *backend)
 {
     if (backend == NULL || backend->persist == NULL ||
-        backend->remove == NULL || backend->scan == NULL ||
+        backend->remove == NULL ||
+        (backend->scan == NULL && backend->scan_next == NULL) ||
         backend->read == NULL)
         return INFINOS_OBJECT_INVALID;
 
@@ -61,23 +85,31 @@ infinos_object_store_init_persistent(
     persistence.persist = backend->persist;
     persistence.remove = backend->remove;
     persistence.scan = backend->scan;
+    persistence.scan_next = backend->scan_next;
     persistence.read = backend->read;
+    persistence.verify = backend->verify;
     persistence_enabled = 1;
 
-    for (size_t index = 0; ; ++index) {
+    size_t index = 0U;
+    uint32_t cursor = 0U;
+
+    for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan(index, id, &size);
+        int result = persistence.scan_next != NULL
+            ? persistence.scan_next(&cursor, id, &size)
+            : persistence.scan(index, id, &size);
 
-        if (result == 0)
-            break;
+        if (result == 0) break;
 
         if (result != 1 ||
             size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE ||
-            index == SIZE_MAX) {
+            (persistence.scan_next == NULL && index == SIZE_MAX)) {
             persistence_failed = 1;
             return INFINOS_OBJECT_INTEGRITY_ERROR;
         }
+
+        if (persistence.scan_next == NULL) ++index;
     }
 
     return INFINOS_OBJECT_OK;
@@ -168,6 +200,9 @@ infinos_object_store_verify(const infinos_object_id_t object_id)
     if (!persistence_enabled || persistence_failed)
         return INFINOS_OBJECT_IO_ERROR;
 
+    if (persistence.verify != NULL)
+        return persistence.verify(object_id);
+
     size_t size = 0U;
     int found = find_object(object_id, &size);
 
@@ -225,13 +260,22 @@ infinos_object_store_remove(const infinos_object_id_t object_id)
 
 infinos_object_status_t
 infinos_object_store_collect(
-    const infinos_object_id_t *live_ids, size_t live_count)
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms)
 {
+    if (verify_ms == NULL || scan_remove_ms == NULL)
+        return INFINOS_OBJECT_INVALID;
+
+    *verify_ms = 0U;
+    *scan_remove_ms = 0U;
+
     if (live_count != 0U && live_ids == NULL)
         return INFINOS_OBJECT_INVALID;
 
     if (!persistence_enabled || persistence_failed)
         return INFINOS_OBJECT_IO_ERROR;
+
+    uint64_t verify_start = object_store_perf_ticks();
 
     for (size_t i = 0; i < live_count; ++i) {
         infinos_object_status_t status =
@@ -246,14 +290,26 @@ infinos_object_store_collect(
         }
     }
 
-    /* Removing an entry shifts the packed scan index, so don't advance. */
-    for (size_t index = 0; ; ) {
+    uint64_t verify_end = object_store_perf_ticks();
+    *verify_ms = object_store_perf_ms(verify_end - verify_start);
+
+    uint64_t scan_remove_start = object_store_perf_ticks();
+
+    /*
+     * scan_next advances beyond the physical extent before removal.
+     * The legacy ordinal iterator retains its no-advance rule.
+     */
+    size_t index = 0U;
+    uint32_t cursor = 0U;
+
+    for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan(index, id, &size);
+        int result = persistence.scan_next != NULL
+            ? persistence.scan_next(&cursor, id, &size)
+            : persistence.scan(index, id, &size);
 
-        if (result == 0)
-            break;
+        if (result == 0) break;
         if (result != 1 ||
             size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE)
             return INFINOS_OBJECT_IO_ERROR;
@@ -268,13 +324,19 @@ infinos_object_store_collect(
         }
 
         if (live) {
-            if (index == SIZE_MAX)
-                return INFINOS_OBJECT_IO_ERROR;
-            ++index;
+            if (persistence.scan_next == NULL) {
+                if (index == SIZE_MAX)
+                    return INFINOS_OBJECT_IO_ERROR;
+                ++index;
+            }
         } else if (persistence.remove(id) != 0) {
             return INFINOS_OBJECT_IO_ERROR;
         }
     }
+
+    *scan_remove_ms =
+        object_store_perf_ms(
+            object_store_perf_ticks() - scan_remove_start);
 
     return INFINOS_OBJECT_OK;
 }
@@ -285,19 +347,25 @@ size_t infinos_object_store_count(void)
         return 0U;
 
     size_t count = 0U;
-    for (size_t index = 0; ; ++index) {
+    size_t index = 0U;
+    uint32_t cursor = 0U;
+
+    for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan(index, id, &size);
+        int result = persistence.scan_next != NULL
+            ? persistence.scan_next(&cursor, id, &size)
+            : persistence.scan(index, id, &size);
 
-        if (result == 0)
-            return count;
+        if (result == 0) return count;
         if (result != 1 ||
             size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE ||
-            count == SIZE_MAX || index == SIZE_MAX)
+            count == SIZE_MAX ||
+            (persistence.scan_next == NULL && index == SIZE_MAX))
             return 0U;
 
         ++count;
+        if (persistence.scan_next == NULL) ++index;
     }
 }
 
@@ -307,18 +375,24 @@ size_t infinos_object_store_bytes_used(void)
         return 0U;
 
     size_t total = 0U;
-    for (size_t index = 0; ; ++index) {
+    size_t index = 0U;
+    uint32_t cursor = 0U;
+
+    for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan(index, id, &size);
+        int result = persistence.scan_next != NULL
+            ? persistence.scan_next(&cursor, id, &size)
+            : persistence.scan(index, id, &size);
 
-        if (result == 0)
-            return total;
+        if (result == 0) return total;
         if (result != 1 ||
             size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE ||
-            size > SIZE_MAX - total || index == SIZE_MAX)
+            size > SIZE_MAX - total ||
+            (persistence.scan_next == NULL && index == SIZE_MAX))
             return 0U;
 
         total += size;
+        if (persistence.scan_next == NULL) ++index;
     }
 }

@@ -15,6 +15,13 @@
 #define FS_CONTROL_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_CONTROL_STAGING_ADDRESS)
 
+static uint32_t filesystem_last_save_object_ms;
+static uint32_t filesystem_last_save_snapshot_ms;
+static uint32_t filesystem_last_save_commit_ms;
+static uint32_t filesystem_last_save_gc_ms;
+static uint32_t filesystem_last_save_gc_verify_ms;
+static uint32_t filesystem_last_save_gc_scan_remove_ms;
+
 #define FS_OBJECT_STAGING \
     ((uint8_t *)(uintptr_t)INFINFS_OBJECT_STORE_STAGING_ADDRESS)
 
@@ -505,21 +512,47 @@ static infinfs_status_t filesystem_mutation_finish(
         return status;
     }
 
-    if (infinfs_snapshot(metadata_after) != INFINFS_OK ||
-        infinfs_disk_commit(&disk_io, metadata_after) != INFINFS_OK) {
+    uint64_t start = fs_perf_ticks();
+    filesystem_last_save_snapshot_ms = 0U;
+    filesystem_last_save_commit_ms = 0U;
+    filesystem_last_save_gc_ms = 0U;
+    filesystem_last_save_gc_verify_ms = 0U;
+    filesystem_last_save_gc_scan_remove_ms = 0U;
+
+    if (infinfs_snapshot(metadata_after) != INFINFS_OK) {
         (void)infinfs_restore(metadata_before);
-
-        microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: metadata commit failed; "
-            "namespace rolled back\\n");
-
         return INFINFS_STORAGE_ERROR;
     }
 
+    uint64_t snapshot_end = fs_perf_ticks();
+    filesystem_last_save_snapshot_ms =
+        fs_perf_ms(snapshot_end - start);
+
+    if (infinfs_disk_commit(&disk_io, metadata_after) != INFINFS_OK) {
+        (void)infinfs_restore(metadata_before);
+        return INFINFS_STORAGE_ERROR;
+    }
+
+    uint64_t commit_end = fs_perf_ticks();
+    filesystem_last_save_commit_ms =
+        fs_perf_ms(commit_end - snapshot_end);
+
     infinfs_status_t gc_status = object_store_collect();
+
+    uint64_t gc_end = fs_perf_ticks();
+    filesystem_last_save_gc_ms =
+        fs_perf_ms(gc_end - commit_end);
+
+    microkit_dbg_puts("INFINOS|SAVE_PERF: snapshot_ms=");
+    microkit_dbg_put32(fs_perf_ms(snapshot_end - start));
+    microkit_dbg_puts(" commit_ms=");
+    microkit_dbg_put32(fs_perf_ms(commit_end - snapshot_end));
+    microkit_dbg_puts(" gc_ms=");
+    microkit_dbg_put32(fs_perf_ms(gc_end - commit_end));
+    microkit_dbg_puts("\n");
     if (gc_status != INFINFS_OK) {
         microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: Object Store GC deferred\\n");
+            "INFINOS|FILESYSTEM: Object Store GC deferred\n");
     }
 
     return INFINFS_OK;
@@ -711,19 +744,19 @@ static infinfs_status_t object_store_get(
 
         switch (status) {
         case INFINOS_OBJECT_STORE_STATUS_NOT_FOUND:
-            microkit_dbg_puts("NOT_FOUND\\n");
+            microkit_dbg_puts("NOT_FOUND\n");
             break;
         case INFINOS_OBJECT_STORE_STATUS_INTEGRITY:
-            microkit_dbg_puts("INTEGRITY\\n");
+            microkit_dbg_puts("INTEGRITY\n");
             break;
         case INFINOS_OBJECT_STORE_STATUS_DENIED:
-            microkit_dbg_puts("DENIED\\n");
+            microkit_dbg_puts("DENIED\n");
             break;
         case INFINOS_OBJECT_STORE_STATUS_IO:
-            microkit_dbg_puts("IO\\n");
+            microkit_dbg_puts("IO\n");
             break;
         default:
-            microkit_dbg_puts("OTHER\\n");
+            microkit_dbg_puts("OTHER\n");
             break;
         }
 
@@ -773,11 +806,17 @@ static infinfs_status_t object_store_collect(void)
             INFINOS_OBJECT_STORE_GC_REQUEST_WORDS));
 
     if (microkit_msginfo_get_label(response) != 0 ||
-        microkit_msginfo_get_count(response) != 1U ||
+        microkit_msginfo_get_count(response) !=
+            INFINOS_OBJECT_STORE_GC_RESPONSE_WORDS ||
         (uint32_t)microkit_mr_get(0) !=
             INFINOS_OBJECT_STORE_STATUS_OK) {
         return INFINFS_STORAGE_ERROR;
     }
+
+    filesystem_last_save_gc_verify_ms =
+        (uint32_t)microkit_mr_get(1);
+    filesystem_last_save_gc_scan_remove_ms =
+        (uint32_t)microkit_mr_get(2);
 
     return INFINFS_OK;
 }
@@ -1094,6 +1133,23 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         return respond(INFINFS_STATUS_INVALID, 0U);
     }
 
+    if (operation == INFINFS_OP_PERF_STATUS) {
+        if (count != 2U) {
+            return respond(INFINFS_STATUS_INVALID, 0U);
+        }
+
+        microkit_mr_set(0, INFINFS_STATUS_OK);
+        microkit_mr_set(1, filesystem_last_save_object_ms);
+        microkit_mr_set(2, filesystem_last_save_snapshot_ms);
+        microkit_mr_set(3, filesystem_last_save_commit_ms);
+        microkit_mr_set(4, filesystem_last_save_gc_ms);
+        microkit_mr_set(5, filesystem_last_save_gc_verify_ms);
+        microkit_mr_set(6, filesystem_last_save_gc_scan_remove_ms);
+
+        return microkit_msginfo_new(
+            0, INFINFS_PERF_RESPONSE_WORDS);
+    }
+
     if (operation == INFINFS_OP_STATS) {
         if (count != 2U) {
             return respond(INFINFS_STATUS_INVALID, 0U);
@@ -1203,7 +1259,7 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         filesystem_recovery_wipe.active = 0U;
 
         microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: recovery transaction aborted; disk read-only\\n");
+            "INFINOS|FILESYSTEM: recovery transaction aborted; disk read-only\n");
 
         return respond(INFINFS_STATUS_OK, 0U);
     }
@@ -1417,13 +1473,30 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
             return respond(INFINFS_STATUS_INVALID, 0U);
         }
 
+        microkit_dbg_puts("INFINOS|SAVE_PERF: WRITE_RECEIVED\n");
+        filesystem_last_save_object_ms = 0U;
+        filesystem_last_save_snapshot_ms = 0U;
+        filesystem_last_save_commit_ms = 0U;
+        filesystem_last_save_gc_ms = 0U;
+        filesystem_last_save_gc_verify_ms = 0U;
+        filesystem_last_save_gc_scan_remove_ms = 0U;
+
         infinfs_status_t status = filesystem_mutation_begin();
         if (status != INFINFS_OK) {
             return respond(protocol_status(status), 0U);
         }
 
+        uint64_t object_start = fs_perf_ticks();
+
         status = infinfs_write(
             path, FS_CONTROL_STAGING + path_length, data_length);
+
+        filesystem_last_save_object_ms =
+            fs_perf_ms(fs_perf_ticks() - object_start);
+
+        microkit_dbg_puts("INFINOS|SAVE_PERF: object_ms=");
+        microkit_dbg_put32(fs_perf_ms(fs_perf_ticks() - object_start));
+        microkit_dbg_puts("\n");
 
         microkit_dbg_puts(
             "INFINOS|FILESYSTEM: object write status=");

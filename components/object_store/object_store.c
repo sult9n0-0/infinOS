@@ -56,7 +56,8 @@ static int find_object(const uint8_t *object_id)
 static int persistent_scan_enabled(void)
 {
     return persistence_enabled &&
-           persistence.scan != NULL &&
+           (persistence.scan != NULL ||
+            persistence.scan_next != NULL) &&
            persistence.read != NULL;
 }
 
@@ -106,6 +107,7 @@ static int persistent_find_object(
 void infinos_object_store_init(void)
 {
     object_store.object_count = 0;
+    persistence.verify = NULL;
     persistence_enabled = 0;
     persistence_failed = 0;
 
@@ -122,7 +124,8 @@ infinos_object_store_init_persistent(
     if (backend == NULL ||
         backend->persist == NULL ||
         (backend->load == NULL &&
-         (backend->scan == NULL || backend->read == NULL))) {
+         ((backend->scan == NULL && backend->scan_next == NULL) ||
+          backend->read == NULL))) {
         return INFINOS_OBJECT_INVALID;
     }
 
@@ -131,7 +134,9 @@ infinos_object_store_init_persistent(
     persistence.load = backend->load;
     persistence.remove = backend->remove;
     persistence.scan = backend->scan;
+    persistence.scan_next = backend->scan_next;
     persistence.read = backend->read;
+    persistence.verify = backend->verify;
     persistence_enabled = 1;
 
     if (persistent_scan_enabled()) {
@@ -452,6 +457,9 @@ infinos_object_store_verify(const infinos_object_id_t object_id)
     if (object_id == NULL)
         return INFINOS_OBJECT_INVALID;
 
+    if (persistence_enabled && persistence.verify != NULL)
+        return persistence.verify(object_id);
+
     int index = -1;
 
     if (!persistent_scan_enabled()) {
@@ -567,8 +575,15 @@ infinos_object_store_remove(const infinos_object_id_t object_id)
 
 infinos_object_status_t
 infinos_object_store_collect(
-    const infinos_object_id_t *live_ids, size_t live_count)
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms)
 {
+    if (verify_ms == NULL || scan_remove_ms == NULL)
+        return INFINOS_OBJECT_INVALID;
+
+    *verify_ms = 0U;
+    *scan_remove_ms = 0U;
+
     if ((live_count != 0U && live_ids == NULL) ||
         (!persistent_scan_enabled() &&
          live_count > INFINOS_OBJECT_STORE_MAX_OBJECTS)) {
@@ -591,13 +606,21 @@ infinos_object_store_collect(
 
     if (persistent_scan_enabled()) {
         size_t index = 0U;
+        uint32_t sector_cursor = 0U;
 
         for (;;) {
             infinos_object_id_t object_id;
             size_t object_size = 0U;
 
-            int result = persistence.scan(
-                index, object_id, &object_size);
+            int result;
+
+            if (persistence.scan_next != NULL) {
+                result = persistence.scan_next(
+                    &sector_cursor, object_id, &object_size);
+            } else {
+                result = persistence.scan(
+                    index, object_id, &object_size);
+            }
 
             if (result == 0)
                 break;
@@ -615,7 +638,8 @@ infinos_object_store_collect(
             }
 
             if (live) {
-                ++index;
+                if (persistence.scan_next == NULL)
+                    ++index;
                 continue;
             }
 
@@ -625,7 +649,11 @@ infinos_object_store_collect(
             }
 
             object_store.object_count--;
-            /* Do not advance: the next scan index has shifted. */
+
+            /*
+             * scan_next already advanced beyond the physical extent.
+             * Legacy ordinal scan deliberately does not advance here.
+             */
         }
 
         return INFINOS_OBJECT_OK;

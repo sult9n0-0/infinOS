@@ -166,6 +166,8 @@ int main(void)
 
     failures += !check(1, "enumerate all 40 recovered objects");
 
+
+
     for (unsigned j = 0; j < sizeof(payload); ++j) {
         payload[j] = (uint8_t)(7U + j);
     }
@@ -474,8 +476,13 @@ int main(void)
             infinos_object_store_count() == 39U,
             "remove persistent object through public API");
 
+        uint32_t collect_verify_ms = 0U;
+        uint32_t collect_scan_remove_ms = 0U;
+
         failures += !check(
-            infinos_object_store_collect(&api_ids[1], 19U) ==
+            infinos_object_store_collect(
+                &api_ids[1], 19U,
+                &collect_verify_ms, &collect_scan_remove_ms) ==
                 INFINOS_OBJECT_OK &&
             infinos_object_store_count() == 19U,
             "collect persistent objects beyond 32");
@@ -494,6 +501,80 @@ int main(void)
 
 integration_done:
         ;
+    }
+
+
+    /*
+     * Verify that payload corruption is detected and restoration succeeds.
+     */
+    {
+        infinos_object_id_t valid_id;
+        uint8_t valid_payload[73];
+        uint32_t extent = UINT32_MAX;
+        size_t disk_index = 0U;
+        int found = 0;
+
+        for (unsigned i = 0U; i < sizeof(valid_payload); ++i)
+            valid_payload[i] = (uint8_t)(0xA5U ^ i);
+
+        infinos_sha256(valid_payload, sizeof(valid_payload), valid_id);
+
+        failures += !check(
+            persistence.persist(valid_id, valid_payload,
+                                sizeof(valid_payload)) == 0,
+            "persist content-addressed corruption-test object");
+
+        failures += !check(
+            persistence.verify(valid_id) == INFINOS_OBJECT_OK,
+            "verify intact V2 payload");
+
+        for (uint32_t i = 0U;
+             i < INFINOS_OBJECT_STORE_V2_DATA_SECTORS; ++i) {
+            uint64_t header_sector =
+                INFIN_DISK_OBJECT_STORE_START_SECTOR +
+                INFINOS_OBJECT_STORE_V2_METADATA_SECTORS + i;
+
+            const uint8_t *header =
+                disk[header_sector -
+                     INFIN_DISK_OBJECT_STORE_START_SECTOR];
+
+            if (header[0] == 0x58U &&
+                header[1] == 0x42U &&
+                header[2] == 0x4FU &&
+                header[3] == 0x49U &&
+                memcmp(header + 20U, valid_id,
+                       sizeof(valid_id)) == 0) {
+                extent = i;
+                found = 1;
+                break;
+            }
+        }
+
+        failures += !check(found, "locate content-addressed V2 object");
+
+        if (found) {
+            uint64_t payload_sector =
+                INFIN_DISK_OBJECT_STORE_START_SECTOR +
+                INFINOS_OBJECT_STORE_V2_METADATA_SECTORS +
+                extent + 1U;
+
+            disk_index = (size_t)(
+                payload_sector -
+                INFIN_DISK_OBJECT_STORE_START_SECTOR);
+
+            disk[disk_index][0] ^= 0x01U;
+
+            failures += !check(
+                persistence.verify(valid_id) ==
+                    INFINOS_OBJECT_INTEGRITY_ERROR,
+                "detect corrupted V2 object payload");
+
+            disk[disk_index][0] ^= 0x01U;
+
+            failures += !check(
+                persistence.verify(valid_id) == INFINOS_OBJECT_OK,
+                "verify V2 object after payload restoration");
+        }
     }
 
 done:

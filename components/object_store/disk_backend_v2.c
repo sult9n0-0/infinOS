@@ -491,6 +491,68 @@ static int v2_scan_objects(
     return 0;
 }
 
+/*
+ * Enumerate objects in physical-sector order.
+ *
+ * The cursor belongs to the caller, so independent enumerations
+ * do not share iterator state. Advancing past the entire validated
+ * extent also makes removal of the returned object safe.
+ */
+static int v2_scan_next(
+    uint32_t *sector_cursor,
+    infinos_object_id_t object_id,
+    size_t *size)
+{
+    if (v2_failed || sector_cursor == NULL) {
+        return -1;
+    }
+
+    if (*sector_cursor > INFINOS_OBJECT_STORE_V2_DATA_SECTORS) {
+        return -1;
+    }
+
+    uint32_t index = *sector_cursor;
+
+    while (index < INFINOS_OBJECT_STORE_V2_DATA_SECTORS) {
+        if (!v2_header_bit_get(index)) {
+            ++index;
+            continue;
+        }
+
+        uint8_t header[512];
+        uint32_t object_size = 0U;
+        uint32_t extent_sectors = 0U;
+        infinos_object_id_t id;
+
+        if (!v2_read_header(index, header, &object_size,
+                            &extent_sectors, id)) {
+            return -1;
+        }
+
+        /* No other object header may occur inside this extent. */
+        for (uint32_t i = 1U; i < extent_sectors; ++i) {
+            if (v2_header_bit_get(index + i)) {
+                return -1;
+            }
+        }
+
+        *sector_cursor = index + extent_sectors;
+
+        if (object_id != NULL) {
+            memcpy(object_id, id, sizeof(id));
+        }
+
+        if (size != NULL) {
+            *size = object_size;
+        }
+
+        return 1;
+    }
+
+    *sector_cursor = INFINOS_OBJECT_STORE_V2_DATA_SECTORS;
+    return 0;
+}
+
 static void v2_write_header(
     uint8_t header[512],
     uint32_t index,
@@ -508,6 +570,58 @@ static void v2_write_header(
     v2_put32(header + V2_HEADER_CRC_OFFSET, 0U);
     v2_put32(header + V2_HEADER_CRC_OFFSET,
              v2_crc32(header, 512U));
+}
+
+static infinos_object_status_t v2_verify_object(
+    const infinos_object_id_t object_id)
+{
+    if (object_id == NULL)
+        return INFINOS_OBJECT_INVALID;
+    if (v2_failed)
+        return INFINOS_OBJECT_IO_ERROR;
+
+    uint8_t header[512];
+    uint8_t sector[512];
+    uint8_t digest[INFINOS_SHA256_DIGEST_SIZE];
+
+    for (uint32_t index = 0U;
+         index < INFINOS_OBJECT_STORE_V2_DATA_SECTORS; ++index) {
+        if (!v2_header_bit_get(index))
+            continue;
+
+        uint32_t size = 0U, sectors = 0U;
+        infinos_object_id_t id;
+
+        if (!v2_read_header(index, header, &size, &sectors, id))
+            return INFINOS_OBJECT_IO_ERROR;
+
+        if (memcmp(id, object_id, sizeof(id)) != 0)
+            continue;
+
+        infinos_sha256_context_t hash;
+        infinos_sha256_init(&hash);
+
+        size_t remaining = size;
+
+        for (uint32_t i = 1U; i < sectors; ++i) {
+            if (v2_read(v2_data_sector(index + i), sector) != 0)
+                return INFINOS_OBJECT_IO_ERROR;
+
+            size_t amount = remaining < sizeof(sector)
+                ? remaining : sizeof(sector);
+
+            infinos_sha256_update(&hash, sector, amount);
+            remaining -= amount;
+        }
+
+        infinos_sha256_final(&hash, digest);
+
+        return memcmp(digest, object_id, sizeof(digest)) == 0
+            ? INFINOS_OBJECT_OK
+            : INFINOS_OBJECT_INTEGRITY_ERROR;
+    }
+
+    return INFINOS_OBJECT_NOT_FOUND;
 }
 
 static int v2_read_object(
@@ -757,9 +871,9 @@ int infinos_object_store_disk_backend_v2_init(
         }
     }
 
-    size_t index = 0U;
+    uint32_t sector_cursor = 0U;
     for (;;) {
-        int result = v2_scan_objects(index, NULL, NULL);
+        int result = v2_scan_next(&sector_cursor, NULL, NULL);
         if (result < 0) {
             v2_failed = 1;
             return -1;
@@ -767,14 +881,15 @@ int infinos_object_store_disk_backend_v2_init(
         if (result == 0) {
             break;
         }
-        ++index;
     }
 
     persistence->persist = v2_persist_object;
     persistence->load = NULL;
     persistence->remove = v2_remove_object;
     persistence->scan = v2_scan_objects;
+    persistence->scan_next = v2_scan_next;
     persistence->read = v2_read_object;
+    persistence->verify = v2_verify_object;
 
     return 0;
 }

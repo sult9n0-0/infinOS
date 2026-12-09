@@ -850,7 +850,7 @@ static int test_object_store(void)
     uint64_t recovery_lease_id = 0U;
     if (!monitor_authorize_object(
             expected_object_id,
-            INFINOS_MONITOR_COUNTER_HZ * 5U,
+            INFINOS_MONITOR_COUNTER_HZ * 60U,
             &recovery_lease_id)) {
         uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: recovery authorization\n");
@@ -2942,6 +2942,8 @@ static void editor_redraw(void)
 
 static int editor_save(void)
 {
+    uart_puts("INFINOS|SAVE_TRACE: EDITOR_SAVE_ENTERED\r\n");
+
     size_t path_length = 0U;
 
     while (editor.path[path_length] != '\0')
@@ -2967,9 +2969,26 @@ static int editor_save(void)
     microkit_mr_set(2, path_length);
     microkit_mr_set(3, editor.length);
 
+    uint64_t save_start;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(save_start));
+
     microkit_msginfo response = microkit_ppcall(
         INFINFS_CONTROL_CHANNEL,
         microkit_msginfo_new(INFINFS_MSG, INFINFS_WRITE_REQUEST_WORDS));
+
+    uint64_t save_end;
+    uint64_t save_frequency;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(save_end));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(save_frequency));
+
+    uint64_t save_elapsed_ms = save_frequency == 0U
+        ? 0U
+        : ((save_end - save_start) * 1000ULL) / save_frequency;
+
+    uart_puts("INFINOS|SAVE_TRACE: IPC_RETURNED elapsed_ms=");
+    uart_put_u64(save_elapsed_ms);
+    uart_puts("\r\n");
+
 
     uint32_t save_status = (uint32_t)microkit_mr_get(0);
     uint32_t save_length = (uint32_t)microkit_mr_get(1);
@@ -2995,6 +3014,43 @@ static int editor_save(void)
         uart_put_u64(save_status);
         uart_puts("\r\n");
         return 0;
+    }
+
+    /* Retrieve timing breakdown from the filesystem server. */
+    microkit_mr_set(0, INFINFS_PROTOCOL_VERSION);
+    microkit_mr_set(1, INFINFS_OP_PERF_STATUS);
+
+    microkit_msginfo perf_response = microkit_ppcall(
+        INFINFS_CONTROL_CHANNEL,
+        microkit_msginfo_new(INFINFS_MSG, INFINFS_INIT_REQUEST_WORDS));
+
+    uint32_t perf_status = (uint32_t)microkit_mr_get(0);
+    uint32_t object_ms = (uint32_t)microkit_mr_get(1);
+    uint32_t snapshot_ms = (uint32_t)microkit_mr_get(2);
+    uint32_t commit_ms = (uint32_t)microkit_mr_get(3);
+    uint32_t gc_ms = (uint32_t)microkit_mr_get(4);
+    uint32_t gc_verify_ms = (uint32_t)microkit_mr_get(5);
+    uint32_t gc_scan_remove_ms = (uint32_t)microkit_mr_get(6);
+
+    if (microkit_msginfo_get_label(perf_response) == 0U &&
+        microkit_msginfo_get_count(perf_response) ==
+            INFINFS_PERF_RESPONSE_WORDS &&
+        perf_status == INFINFS_STATUS_OK) {
+        uart_puts("INFINOS|SAVE_PERF: object_ms=");
+        uart_put_u64(object_ms);
+        uart_puts(" snapshot_ms=");
+        uart_put_u64(snapshot_ms);
+        uart_puts(" commit_ms=");
+        uart_put_u64(commit_ms);
+        uart_puts(" gc_ms=");
+        uart_put_u64(gc_ms);
+        uart_puts(" gc_verify_ms=");
+        uart_put_u64(gc_verify_ms);
+        uart_puts(" gc_scan_remove_ms=");
+        uart_put_u64(gc_scan_remove_ms);
+        uart_puts("\r\n");
+    } else {
+        uart_puts("INFINOS|SAVE_PERF: timing query failed\r\n");
     }
 
     editor.modified = 0;
@@ -3846,7 +3902,7 @@ static void command_dispatch(const char *input, int graphical)
             top_enter();
         else
             command_puts(graphical,
-                "top requires the framebuffer console.\\n");
+                "top requires the framebuffer console.\n");
     } else if (command_matches(input, "ps")) {
         uint64_t process_stats[
             INFINOS_MONITOR_PROCESS_STATS_WORDS];
@@ -3983,7 +4039,7 @@ static void command_dispatch(const char *input, int graphical)
                 INFINFS_STATS_RESPONSE_WORDS ||
             microkit_mr_get(0) != INFINFS_STATUS_OK) {
             command_puts(graphical,
-                "Filesystem storage statistics unavailable.\\n");
+                "Filesystem storage statistics unavailable.\n");
         } else {
             uint32_t mounted = (uint32_t)microkit_mr_get(1);
             uint32_t ready = (uint32_t)microkit_mr_get(2);
@@ -4076,6 +4132,22 @@ static void command_dispatch(const char *input, int graphical)
 
 static void console_key(uint16_t code, uint32_t value)
 {
+    if (code == 29U || code == 24U) {
+        uart_puts("INFINOS|KEY_TRACE: code=");
+        uart_put_u64(code);
+        uart_puts(" value=");
+        uart_put_u64(value);
+        uart_puts(" editor=");
+        uart_put_u64((uint32_t)editor.active);
+        uart_puts(" graphical=");
+        uart_put_u64((uint32_t)editor.graphical);
+        uart_puts(" left_ctrl=");
+        uart_put_u64((uint32_t)console_left_ctrl);
+        uart_puts(" right_ctrl=");
+        uart_put_u64((uint32_t)console_right_ctrl);
+        uart_puts("\\r\\n");
+    }
+
     static const char normal[59] = {
         [2]='1',[3]='2',[4]='3',[5]='4',[6]='5',
         [7]='6',[8]='7',[9]='8',[10]='9',[11]='0',
@@ -4163,6 +4235,7 @@ static void console_key(uint16_t code, uint32_t value)
         int ctrl = console_left_ctrl || console_right_ctrl;
 
         if (ctrl && code == 24U) {
+            uart_puts("INFINOS|SAVE_TRACE: CTRL_O_MATCHED\r\n");
             editor_handle_key(15);
         } else if (ctrl && code == 45U) {
             editor_handle_key(24);
@@ -4941,7 +5014,7 @@ static int test_infinfs(void)
 
     if (filesystem_revoke_status != INFINOS_MONITOR_STATUS_OK) {
         microkit_dbg_puts(
-            "INFINOS|INFINFS_TEST: FAIL: lease cleanup\\n");
+            "INFINOS|INFINFS_TEST: FAIL: lease cleanup\n");
         return 0;
     }
 

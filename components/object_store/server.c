@@ -389,11 +389,23 @@ microkit_msginfo protected(microkit_channel ch,
             return respond(init_status, 1);
         }
 
+        uint32_t verify_ms = 0U;
+        uint32_t scan_remove_ms = 0U;
+
         infinos_object_status_t status = infinos_object_store_collect(
             (const infinos_object_id_t *)staging_buffer,
-            live_count);
+            live_count, &verify_ms, &scan_remove_ms);
 
-        return respond(object_store_protocol_status(status), 1);
+        uint32_t protocol_status = object_store_protocol_status(status);
+        if (protocol_status != INFINOS_OBJECT_STORE_STATUS_OK)
+            return respond(protocol_status, 1);
+
+        microkit_mr_set(0, protocol_status);
+        microkit_mr_set(1, verify_ms);
+        microkit_mr_set(2, scan_remove_ms);
+
+        return microkit_msginfo_new(
+            0, INFINOS_OBJECT_STORE_GC_RESPONSE_WORDS);
     }
 
     return respond(INFINOS_OBJECT_STORE_STATUS_INVALID, 1);
