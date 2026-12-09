@@ -34,6 +34,20 @@ typedef struct {
                 uint8_t *data,
                 size_t capacity,
                 size_t *size);
+    int (*remove)(const infinos_object_id_t object_id);
+
+    /*
+     * V2 disk-backed access.
+     * scan: 1 = object found, 0 = end, -1 = error.
+     */
+    int (*scan)(size_t index,
+                infinos_object_id_t object_id,
+                size_t *size);
+
+    int (*read)(const infinos_object_id_t object_id,
+                size_t offset,
+                uint8_t *buffer,
+                size_t length);
 } infinos_object_store_persistence_t;
 
 /*
@@ -55,6 +69,20 @@ infinos_object_status_t
 infinos_object_store_get(const infinos_object_id_t object_id,
                          const uint8_t **data,
                          size_t *size);
+
+infinos_object_status_t
+infinos_object_store_read(const infinos_object_id_t object_id,
+                          size_t offset,
+                          uint8_t *buffer,
+                          size_t length,
+                          size_t *object_size);
+
+infinos_object_status_t
+infinos_object_store_remove(const infinos_object_id_t object_id);
+
+infinos_object_status_t
+infinos_object_store_collect(
+    const infinos_object_id_t *live_ids, size_t live_count);
 
 infinos_object_status_t
 infinos_object_store_verify(const infinos_object_id_t object_id);

@@ -131,6 +131,11 @@
     </channel>
 
     <channel>
+        <end pd="control" id="8"/>
+        <end pd="wasm" id="1"/>
+    </channel>
+
+    <channel>
         <end pd="control" id="3" pp="true"/>
         <end pd="infinos_monitor" id="0"/>
     </channel>
