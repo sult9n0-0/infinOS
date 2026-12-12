@@ -55,7 +55,12 @@ SERIAL_PATH = f"/tmp/infinos-serial-{os.getpid()}.sock"
 MONITOR_PATH = f"/tmp/infinos-monitor-{os.getpid()}.sock"
 SHUTDOWN_TOKEN = b"INFINOS|SHUTDOWN_REQUEST"
 DIAG_PREFIX = b"INFINOS|DIAG|"
-DIAG_LOG_PATH = ROOT / "infinos-diagnostics.log"
+DIAG_LOG_PATH = Path(os.environ.get(
+    "INFINOS_DIAGNOSTICS_LOG",
+    str(ROOT / "infinos-diagnostics.log"),
+))
+if not DIAG_LOG_PATH.is_absolute():
+    DIAG_LOG_PATH = ROOT / DIAG_LOG_PATH
 
 qemu = None
 old_terminal = None
