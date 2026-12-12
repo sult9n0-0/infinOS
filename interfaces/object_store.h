@@ -19,9 +19,19 @@ typedef enum {
     INFINOS_OBJECT_IO_ERROR = 5
 } infinos_object_status_t;
 
+/* Optional detailed garbage-collection timings. */
+typedef struct {
+    uint32_t scan_ms;
+    uint32_t match_ms;
+    uint32_t remove_ms;
+    uint32_t commit_ms;
+} infinos_object_store_gc_timing_t;
+
 /*
  * Persistent backend contract:
- * persist() must durably commit the complete object before returning 0.
+ * persist() durably commits the complete object before returning 0.
+ * Returns -2 when no suitable free extent is available.
+ * Other nonzero results indicate persistence or I/O failure.
  * load() returns 1 for an object, 0 for an empty slot, and -1 on error.
  */
 typedef struct {
@@ -52,6 +62,26 @@ typedef struct {
     int (*scan_next)(uint32_t *sector_cursor,
                      infinos_object_id_t object_id,
                      size_t *size);
+
+    /* Optional iterator returning the physical extent start. */
+    int (*scan_next_extent)(
+        uint32_t *sector_cursor,
+        uint32_t *extent_start,
+        infinos_object_id_t object_id,
+        size_t *size);
+
+    /* Optional removal using a previously discovered extent. */
+    int (*remove_at)(
+        uint32_t extent_start,
+        const infinos_object_id_t object_id);
+
+    /* Optional atomic GC transaction callbacks. */
+    int (*gc_begin)(void);
+    int (*gc_remove_at)(
+        uint32_t extent_start,
+        const infinos_object_id_t object_id);
+    int (*gc_commit)(void);
+    void (*gc_abort)(void);
 
     int (*read)(const infinos_object_id_t object_id,
                 size_t offset,
@@ -97,6 +127,12 @@ infinos_object_status_t
 infinos_object_store_collect(
     const infinos_object_id_t *live_ids, size_t live_count,
     uint32_t *verify_ms, uint32_t *scan_remove_ms);
+
+infinos_object_status_t
+infinos_object_store_collect_detailed(
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms,
+    infinos_object_store_gc_timing_t *timing);
 
 infinos_object_status_t
 infinos_object_store_verify(const infinos_object_id_t object_id);

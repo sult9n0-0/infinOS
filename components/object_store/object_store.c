@@ -75,12 +75,25 @@ static int persistent_find_object(
         return -1;
     }
 
-    for (size_t index = 0U; ; ++index) {
+    uint32_t sector_cursor = 0U;
+    size_t index = 0U;
+
+    for (;;) {
         infinos_object_id_t found_id;
         size_t found_size = 0U;
+        int result;
 
-        int result = persistence.scan(
-            index, found_id, &found_size);
+        if (persistence.scan_next_extent != NULL) {
+            result = persistence.scan_next_extent(
+                &sector_cursor, NULL, found_id, &found_size);
+        } else if (persistence.scan_next != NULL) {
+            result = persistence.scan_next(
+                &sector_cursor, found_id, &found_size);
+        } else if (persistence.scan != NULL) {
+            result = persistence.scan(index, found_id, &found_size);
+        } else {
+            return -1;
+        }
 
         if (result == 0) {
             return 0;
@@ -91,14 +104,14 @@ static int persistent_find_object(
             return -1;
         }
 
+        ++index;
+
         if (bytes_equal(
-                found_id,
-                object_id,
+                found_id, object_id,
                 INFINOS_SHA256_DIGEST_SIZE)) {
             if (object_size != NULL) {
                 *object_size = found_size;
             }
-
             return 1;
         }
     }
@@ -108,6 +121,12 @@ void infinos_object_store_init(void)
 {
     object_store.object_count = 0;
     persistence.verify = NULL;
+    persistence.scan_next_extent = NULL;
+    persistence.remove_at = NULL;
+    persistence.gc_begin = NULL;
+    persistence.gc_remove_at = NULL;
+    persistence.gc_commit = NULL;
+    persistence.gc_abort = NULL;
     persistence_enabled = 0;
     persistence_failed = 0;
 
@@ -135,6 +154,12 @@ infinos_object_store_init_persistent(
     persistence.remove = backend->remove;
     persistence.scan = backend->scan;
     persistence.scan_next = backend->scan_next;
+    persistence.scan_next_extent = backend->scan_next_extent;
+    persistence.remove_at = backend->remove_at;
+    persistence.gc_begin = backend->gc_begin;
+    persistence.gc_remove_at = backend->gc_remove_at;
+    persistence.gc_commit = backend->gc_commit;
+    persistence.gc_abort = backend->gc_abort;
     persistence.read = backend->read;
     persistence.verify = backend->verify;
     persistence_enabled = 1;
@@ -289,7 +314,14 @@ infinos_object_store_put(const void *data,
             return INFINOS_OBJECT_OK;
         }
 
-        if (persistence.persist(digest, (const uint8_t *)data, size) != 0) {
+        int persist_result =
+            persistence.persist(digest, (const uint8_t *)data, size);
+
+        if (persist_result == -2) {
+            return INFINOS_OBJECT_CAPACITY;
+        }
+
+        if (persist_result != 0) {
             return INFINOS_OBJECT_IO_ERROR;
         }
 
@@ -342,6 +374,11 @@ infinos_object_store_put(const void *data,
     if (persistence_enabled) {
         int persist_result =
             persistence.persist(digest, slot->data, size);
+
+        if (persist_result == -2) {
+            slot->size = 0U;
+            return INFINOS_OBJECT_CAPACITY;
+        }
 
         if (persist_result != 0) {
             object_id[0] = (uint8_t)(-persist_result);
@@ -614,7 +651,13 @@ infinos_object_store_collect(
 
             int result;
 
-            if (persistence.scan_next != NULL) {
+            uint32_t extent_start = 0U;
+
+            if (persistence.scan_next_extent != NULL) {
+                result = persistence.scan_next_extent(
+                    &sector_cursor, &extent_start,
+                    object_id, &object_size);
+            } else if (persistence.scan_next != NULL) {
                 result = persistence.scan_next(
                     &sector_cursor, object_id, &object_size);
             } else {
@@ -643,10 +686,19 @@ infinos_object_store_collect(
                 continue;
             }
 
-            if (persistence.remove == NULL ||
-                persistence.remove(object_id) != 0) {
-                return INFINOS_OBJECT_IO_ERROR;
+            int remove_result;
+
+            if (persistence.scan_next_extent != NULL &&
+                persistence.remove_at != NULL) {
+                remove_result = persistence.remove_at(
+                    extent_start, object_id);
+            } else {
+                remove_result = persistence.remove == NULL
+                    ? -1 : persistence.remove(object_id);
             }
+
+            if (remove_result != 0)
+                return INFINOS_OBJECT_IO_ERROR;
 
             object_store.object_count--;
 
@@ -685,6 +737,19 @@ infinos_object_store_collect(
     }
 
     return INFINOS_OBJECT_OK;
+}
+
+infinos_object_status_t
+infinos_object_store_collect_detailed(
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms,
+    infinos_object_store_gc_timing_t *timing)
+{
+    if (timing != NULL)
+        *timing = (infinos_object_store_gc_timing_t){0};
+
+    return infinos_object_store_collect(
+        live_ids, live_count, verify_ms, scan_remove_ms);
 }
 
 size_t infinos_object_store_count(void)

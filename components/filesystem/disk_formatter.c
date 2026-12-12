@@ -77,7 +77,8 @@ infinfs_disk_probe_result_t infinfs_disk_probe(
     }
 
     if (!infinfs_disk_superblock_decode(sector, &superblock) ||
-        !infinfs_disk_object_store_extension_validate(sector)) {
+        (!infinfs_disk_object_store_extension_validate(sector) &&
+         !infinfs_disk_object_store_extension_v2_validate(sector))) {
         return INFINFS_DISK_PROBE_CORRUPT;
     }
 

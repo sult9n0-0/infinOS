@@ -875,19 +875,43 @@ static int test_object_store(void)
         microkit_msginfo_new(INFINOS_OBJECT_STORE_MSG,
                              INFINOS_OBJECT_STORE_GET_REQUEST_WORDS));
 
-    if (microkit_msginfo_get_label(recovery_response) != 0) {
+    /*
+     * Preserve the GET response before the monitor revoke PPCALL
+     * overwrites the shared message registers.
+     */
+    uint32_t recovery_response_label =
+        microkit_msginfo_get_label(recovery_response);
+    uint32_t recovery_status = (uint32_t)microkit_mr_get(0);
+    uint32_t recovery_size = (uint32_t)microkit_mr_get(1);
+    uint32_t recovery_count =
+        microkit_msginfo_get_count(recovery_response);
+
+    /*
+     * GET is the only operation in this recovery flow that needs the
+     * read lease. Release it before first-boot persistence can take time.
+     */
+    uint32_t revoke_status = monitor_revoke_raw(
+        recovery_lease_id, published_object_id);
+
+    uart_puts("INFINOS|MONITOR_TEST: recovery revoke status=");
+    uart_put_u64(revoke_status);
+    uart_puts("\n");
+
+    if (revoke_status != INFINOS_MONITOR_STATUS_OK) {
+        uart_puts(
+            "INFINOS|MONITOR_TEST: FAIL: recovery lease cleanup\n");
+        return 0;
+    }
+
+    if (recovery_response_label != 0) {
         uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: recovery GET label\n");
         return 0;
     }
 
-    uint32_t recovery_status = (uint32_t)microkit_mr_get(0);
-    uint32_t recovery_count =
-        microkit_msginfo_get_count(recovery_response);
-
     if (recovery_status == INFINOS_OBJECT_STORE_STATUS_OK) {
         if (recovery_count != INFINOS_OBJECT_STORE_GET_RESPONSE_WORDS ||
-            microkit_mr_get(1) != sizeof(sample)) {
+            recovery_size != sizeof(sample)) {
             uart_puts(
                 "INFINOS|OBJECT_STORE_TEST: FAIL: recovered size\n");
             return 0;
@@ -950,19 +974,6 @@ static int test_object_store(void)
         uart_puts(
             "INFINOS|OBJECT_STORE_TEST: FAIL: unexpected recovery status\n");
         uart_puts("INFINOS|OBJECT_STORE_TEST: recovery status="); uart_put_u64(recovery_status); uart_puts("\n");
-        return 0;
-    }
-
-    uint32_t revoke_status = monitor_revoke_raw(
-        recovery_lease_id, published_object_id);
-
-    uart_puts("INFINOS|MONITOR_TEST: recovery revoke status=");
-    uart_put_u64(revoke_status);
-    uart_puts("\n");
-
-    if (revoke_status != INFINOS_MONITOR_STATUS_OK) {
-        uart_puts(
-            "INFINOS|MONITOR_TEST: FAIL: recovery lease cleanup\n");
         return 0;
     }
 
@@ -4145,7 +4156,7 @@ static void console_key(uint16_t code, uint32_t value)
         uart_put_u64((uint32_t)console_left_ctrl);
         uart_puts(" right_ctrl=");
         uart_put_u64((uint32_t)console_right_ctrl);
-        uart_puts("\\r\\n");
+        uart_puts("\\r\n");
     }
 
     static const char normal[59] = {
@@ -5126,6 +5137,25 @@ void init(void)
 
     recovery_status_ok = query_infinfs_recovery(
         &recovery_state, &recovery_mounted);
+
+    if (!recovery_status_ok) {
+        microkit_dbg_puts(
+            "INFINOS|RECOVERY: STATUS QUERY FAILED\n");
+    } else {
+        microkit_dbg_puts(
+            recovery_state == INFINFS_RECOVERY_NORMAL
+                ? "INFINOS|RECOVERY: STATE NORMAL\\n"
+                : recovery_state == INFINFS_RECOVERY_CORRUPT
+                    ? "INFINOS|RECOVERY: STATE CORRUPT\\n"
+                    : recovery_state == INFINFS_RECOVERY_IO_ERROR
+                        ? "INFINOS|RECOVERY: STATE IO_ERROR\\n"
+                        : "INFINOS|RECOVERY: STATE UNAVAILABLE_OR_UNKNOWN\n");
+
+        microkit_dbg_puts(
+            recovery_mounted
+                ? "INFINOS|RECOVERY: MOUNTED YES\\n"
+                : "INFINOS|RECOVERY: MOUNTED NO\n");
+    }
 
     if (recovery_status_ok) {
         recovery_pending =

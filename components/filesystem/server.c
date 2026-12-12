@@ -537,23 +537,11 @@ static infinfs_status_t filesystem_mutation_finish(
     filesystem_last_save_commit_ms =
         fs_perf_ms(commit_end - snapshot_end);
 
-    infinfs_status_t gc_status = object_store_collect();
-
-    uint64_t gc_end = fs_perf_ticks();
-    filesystem_last_save_gc_ms =
-        fs_perf_ms(gc_end - commit_end);
-
     microkit_dbg_puts("INFINOS|SAVE_PERF: snapshot_ms=");
     microkit_dbg_put32(fs_perf_ms(snapshot_end - start));
     microkit_dbg_puts(" commit_ms=");
     microkit_dbg_put32(fs_perf_ms(commit_end - snapshot_end));
-    microkit_dbg_puts(" gc_ms=");
-    microkit_dbg_put32(fs_perf_ms(gc_end - commit_end));
-    microkit_dbg_puts("\n");
-    if (gc_status != INFINFS_OK) {
-        microkit_dbg_puts(
-            "INFINOS|FILESYSTEM: Object Store GC deferred\n");
-    }
+    microkit_dbg_puts(" gc_ms=0\n");
 
     return INFINFS_OK;
 }
@@ -1019,6 +1007,16 @@ void init(void)
         "INFINOS|FILESYSTEM: starting disk probe\n");
 
     infinfs_disk_probe_result_t probe = infinfs_disk_probe(&disk_io);
+    if (probe == INFINFS_DISK_PROBE_FORMATTED) {
+        microkit_dbg_puts("INFINOS|FILESYSTEM: probe result FORMATTED\n");
+    } else if (probe == INFINFS_DISK_PROBE_BLANK_CANDIDATE) {
+        microkit_dbg_puts("INFINOS|FILESYSTEM: probe result BLANK_CANDIDATE\n");
+    } else if (probe == INFINFS_DISK_PROBE_CORRUPT) {
+        microkit_dbg_puts("INFINOS|FILESYSTEM: probe result CORRUPT\n");
+    } else {
+        microkit_dbg_puts("INFINOS|FILESYSTEM: probe result IO_ERROR_OR_UNKNOWN\n");
+    }
+
 
     microkit_dbg_puts(
         "INFINOS|FILESYSTEM: disk probe returned\n");
@@ -1491,11 +1489,46 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo)
         status = infinfs_write(
             path, FS_CONTROL_STAGING + path_length, data_length);
 
-        filesystem_last_save_object_ms =
-            fs_perf_ms(fs_perf_ticks() - object_start);
+        uint32_t object_ms = fs_perf_ms(fs_perf_ticks() - object_start);
+
+        if (status == INFINFS_NO_SPACE && filesystem_disk_mounted) {
+            /* Restore the old namespace before building the GC live set. */
+            if (infinfs_restore(metadata_before) != INFINFS_OK) {
+                status = INFINFS_STORAGE_ERROR;
+            } else {
+                filesystem_last_save_gc_verify_ms = 0U;
+                filesystem_last_save_gc_scan_remove_ms = 0U;
+
+                uint64_t gc_start = fs_perf_ticks();
+                infinfs_status_t gc_status = object_store_collect();
+                filesystem_last_save_gc_ms =
+                    fs_perf_ms(fs_perf_ticks() - gc_start);
+
+                if (gc_status != INFINFS_OK) {
+                    status = INFINFS_STORAGE_ERROR;
+                } else {
+                    /* Retry exactly once with the original staged payload. */
+                    uint64_t retry_start = fs_perf_ticks();
+                    status = infinfs_write(
+                        path, FS_CONTROL_STAGING + path_length,
+                        data_length);
+                    object_ms += fs_perf_ms(
+                        fs_perf_ticks() - retry_start);
+                }
+            }
+        }
+
+        /* Do not leave a newly-created empty node after a failed write. */
+        if (status != INFINFS_OK && filesystem_disk_mounted) {
+            if (infinfs_restore(metadata_before) != INFINFS_OK) {
+                status = INFINFS_STORAGE_ERROR;
+            }
+        }
+
+        filesystem_last_save_object_ms = object_ms;
 
         microkit_dbg_puts("INFINOS|SAVE_PERF: object_ms=");
-        microkit_dbg_put32(fs_perf_ms(fs_perf_ticks() - object_start));
+        microkit_dbg_put32(object_ms);
         microkit_dbg_puts("\n");
 
         microkit_dbg_puts(

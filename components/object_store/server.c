@@ -19,6 +19,11 @@ _Static_assert(
     INFINOS_STORAGE_SECTOR_SIZE == 512U,
     "Object-store backend requires 512-byte sectors");
 
+_Static_assert(
+    INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE ==
+        INFINOS_STORAGE_OBJECT_STORE_STAGING_SIZE,
+    "Object-store batch staging must fit the maximum object");
+
 static infinos_object_store_persistence_t disk_persistence;
 static uint32_t object_store_init_state;
 static uint32_t object_store_init_failure_status;
@@ -160,9 +165,11 @@ static uint32_t object_store_ensure_persistent(void)
         return object_store_init_failure_status;
     }
 
-    if (infinos_object_store_disk_backend_init(
+    if (infinos_object_store_disk_backend_init_with_batch_io(
             object_store_storage_read,
             object_store_storage_write,
+            NULL,
+            NULL,
             INFINOS_OBJECT_STORE_DISK_START_SECTOR,
             &disk_persistence) != 0) {
         object_store_init_failure_status =
@@ -391,10 +398,22 @@ microkit_msginfo protected(microkit_channel ch,
 
         uint32_t verify_ms = 0U;
         uint32_t scan_remove_ms = 0U;
+        infinos_object_store_gc_timing_t timing = {0};
 
-        infinos_object_status_t status = infinos_object_store_collect(
-            (const infinos_object_id_t *)staging_buffer,
-            live_count, &verify_ms, &scan_remove_ms);
+        infinos_object_status_t status =
+            infinos_object_store_collect_detailed(
+                (const infinos_object_id_t *)staging_buffer,
+                live_count, &verify_ms, &scan_remove_ms, &timing);
+
+        microkit_dbg_puts("INFINOS|GC_BREAKDOWN: scan_ms=");
+        microkit_dbg_put32(timing.scan_ms);
+        microkit_dbg_puts(" match_ms=");
+        microkit_dbg_put32(timing.match_ms);
+        microkit_dbg_puts(" remove_ms=");
+        microkit_dbg_put32(timing.remove_ms);
+        microkit_dbg_puts(" commit_ms=");
+        microkit_dbg_put32(timing.commit_ms);
+        microkit_dbg_puts("\n");
 
         uint32_t protocol_status = object_store_protocol_status(status);
         if (protocol_status != INFINOS_OBJECT_STORE_STATUS_OK)

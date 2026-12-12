@@ -158,21 +158,58 @@ infinfs_status_t infinfs_disk_commit(
 
     uint32_t node_index = 0U;
 
-    for (uint32_t s = 0U;
-         s < INFINFS_DISK_METADATA_SECTORS;
-         s++) {
-        for (uint32_t offset = 0U;
-             offset < INFINFS_DISK_SECTOR_SIZE;
-             offset += INFINFS_DISK_NODE_SIZE) {
-            encode_snapshot_node(
-                &snapshot[node_index],
-                &sector[offset]);
-            node_index++;
+    if (disk->write_many != 0 && disk->batch_buffer != 0) {
+        /*
+         * Encode the complete metadata region into the caller-owned
+         * staging buffer, then submit it as one contiguous disk write.
+         */
+        for (uint32_t s = 0U;
+             s < INFINFS_DISK_METADATA_SECTORS;
+             s++) {
+            uint8_t *metadata_sector =
+                disk->batch_buffer +
+                s * INFINFS_DISK_SECTOR_SIZE;
+
+            for (uint32_t offset = 0U;
+                 offset < INFINFS_DISK_SECTOR_SIZE;
+                 offset += INFINFS_DISK_NODE_SIZE) {
+                encode_snapshot_node(
+                    &snapshot[node_index],
+                    &metadata_sector[offset]);
+                node_index++;
+            }
         }
 
-        if (!infinfs_disk_write(
-                disk, INFINFS_DISK_METADATA_START + s, sector)) {
+        if (!infinfs_disk_write_many(
+                disk,
+                INFINFS_DISK_METADATA_START,
+                INFINFS_DISK_METADATA_SECTORS,
+                disk->batch_buffer)) {
             return INFINFS_STORAGE_ERROR;
+        }
+    } else {
+        /*
+         * Preserve compatibility with disk providers that do not
+         * support batch writes.
+         */
+        for (uint32_t s = 0U;
+             s < INFINFS_DISK_METADATA_SECTORS;
+             s++) {
+            for (uint32_t offset = 0U;
+                 offset < INFINFS_DISK_SECTOR_SIZE;
+                 offset += INFINFS_DISK_NODE_SIZE) {
+                encode_snapshot_node(
+                    &snapshot[node_index],
+                    &sector[offset]);
+                node_index++;
+            }
+
+            if (!infinfs_disk_write(
+                    disk,
+                    INFINFS_DISK_METADATA_START + s,
+                    sector)) {
+                return INFINFS_STORAGE_ERROR;
+            }
         }
     }
 

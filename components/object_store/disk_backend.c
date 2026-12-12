@@ -13,6 +13,7 @@
 static infinos_object_store_sector_read_fn disk_read;
 static infinos_object_store_sector_write_fn disk_write;
 static uint64_t disk_start;
+static size_t disk_slot_count;
 
 static uint32_t crc32(const uint8_t *data, size_t size)
 {
@@ -103,7 +104,7 @@ static int load_slot(size_t slot,
 {
     uint8_t header[512];
 
-    if (slot >= INFINOS_OBJECT_STORE_DISK_SLOT_COUNT ||
+    if (slot >= disk_slot_count ||
         object_id == NULL || data == NULL || size == NULL ||
         disk_read == NULL ||
         read_header(slot, header) != 0) {
@@ -159,7 +160,7 @@ static int scan_objects(size_t index,
         return -1;
 
     for (size_t slot = 0;
-         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+         slot < disk_slot_count; ++slot) {
         uint32_t object_size, sectors;
 
         if (read_header(slot, header) != 0)
@@ -197,7 +198,7 @@ static infinos_object_status_t disk_verify_object(
     uint8_t digest[INFINOS_SHA256_DIGEST_SIZE];
 
     for (size_t slot = 0U;
-         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+         slot < disk_slot_count; ++slot) {
         uint32_t object_size, sectors;
 
         if (read_header(slot, header) != 0)
@@ -251,7 +252,7 @@ static int read_object(const infinos_object_id_t object_id,
         return -1;
 
     for (size_t slot = 0;
-         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT; ++slot) {
+         slot < disk_slot_count; ++slot) {
         if (read_header(slot, header) != 0)
             return -1;
 
@@ -304,7 +305,7 @@ static int persist_object(const infinos_object_id_t object_id,
                           size_t size)
 {
     uint8_t header[512];
-    size_t free_slot = INFINOS_OBJECT_STORE_DISK_SLOT_COUNT;
+    size_t free_slot = disk_slot_count;
 
     if (disk_read == NULL || disk_write == NULL ||
         object_id == NULL ||
@@ -318,14 +319,14 @@ static int persist_object(const infinos_object_id_t object_id,
      * scan fail closed rather than risking overwriting recoverable data.
      */
     for (size_t slot = 0;
-         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT;
+         slot < disk_slot_count;
          ++slot) {
         if (read_header(slot, header) != 0) {
             return -11;
         }
 
         if (all_zero(header, sizeof(header))) {
-            if (free_slot == INFINOS_OBJECT_STORE_DISK_SLOT_COUNT) {
+            if (free_slot == disk_slot_count) {
                 free_slot = slot;
             }
             continue;
@@ -376,7 +377,7 @@ static int persist_object(const infinos_object_id_t object_id,
         }
     }
 
-    if (free_slot == INFINOS_OBJECT_STORE_DISK_SLOT_COUNT) {
+    if (free_slot == disk_slot_count) {
         return -1;
     }
 
@@ -437,7 +438,7 @@ static int remove_object(
     }
 
     for (size_t slot = 0;
-         slot < INFINOS_OBJECT_STORE_DISK_SLOT_COUNT;
+         slot < disk_slot_count;
          ++slot) {
         if (read_header(slot, header) != 0) {
             return -1;
@@ -478,9 +479,11 @@ static int remove_object(
     return 0;
 }
 
-int infinos_object_store_disk_backend_init(
+int infinos_object_store_disk_backend_init_with_batch_io(
     infinos_object_store_sector_read_fn read_sector,
     infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_read_many_fn read_many,
+    infinos_object_store_sector_write_many_fn write_many,
     uint64_t start_sector,
     infinos_object_store_persistence_t *persistence)
 {
@@ -510,8 +513,9 @@ int infinos_object_store_disk_backend_init(
 
     if (infinfs_disk_object_store_extension_v2_validate(
             superblock_sector)) {
-        return infinos_object_store_disk_backend_v2_init(
-            read_sector, write_sector, start_sector, persistence);
+        return infinos_object_store_disk_backend_v2_init_with_batch_io(
+            read_sector, write_sector, read_many, write_many,
+            start_sector, persistence);
     }
 
     if (!infinfs_disk_object_store_extension_validate(
@@ -519,15 +523,19 @@ int infinos_object_store_disk_backend_init(
         return -1;
     }
 
+    size_t slot_count = get_u32(superblock_sector + 60U);
+
     const uint64_t span =
-        (uint64_t)INFINOS_OBJECT_STORE_DISK_SLOT_COUNT *
+        (uint64_t)slot_count *
         INFINOS_OBJECT_STORE_DISK_SECTORS_PER_SLOT;
 
-    if (start_sector > UINT64_MAX - (span - 1U) ||
+    if (slot_count == 0U ||
+        start_sector > UINT64_MAX - (span - 1U) ||
         start_sector + span > INFINFS_DISK_TOTAL_SECTORS) {
         return -1;
     }
 
+    disk_slot_count = slot_count;
     disk_read = read_sector;
     disk_write = write_sector;
     disk_start = start_sector;
@@ -537,8 +545,37 @@ int infinos_object_store_disk_backend_init(
     persistence->remove = remove_object;
     persistence->scan = scan_objects;
     persistence->scan_next = NULL;
+    persistence->scan_next_extent = NULL;
+    persistence->remove_at = NULL;
+    persistence->gc_begin = NULL;
+    persistence->gc_remove_at = NULL;
+    persistence->gc_commit = NULL;
+    persistence->gc_abort = NULL;
     persistence->read = read_object;
     persistence->verify = disk_verify_object;
 
     return 0;
+}
+
+int infinos_object_store_disk_backend_init_with_batch(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_write_many_fn write_many,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence)
+{
+    return infinos_object_store_disk_backend_init_with_batch_io(
+        read_sector, write_sector, NULL, write_many,
+        start_sector, persistence);
+}
+
+int infinos_object_store_disk_backend_init(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence)
+{
+    return infinos_object_store_disk_backend_init_with_batch(
+        read_sector, write_sector, NULL,
+        start_sector, persistence);
 }

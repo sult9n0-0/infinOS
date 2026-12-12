@@ -4,6 +4,18 @@ static infinos_object_store_persistence_t persistence;
 static int persistence_enabled;
 static int persistence_failed;
 
+#if defined(INFINOS_OBJECT_STORE_HOST_TEST)
+static uint64_t object_store_perf_ticks(void)
+{
+    return 0U;
+}
+
+static uint32_t object_store_perf_ms(uint64_t ticks)
+{
+    (void)ticks;
+    return 0U;
+}
+#else
 static uint64_t object_store_perf_ticks(void)
 {
     uint64_t ticks;
@@ -19,6 +31,7 @@ static uint32_t object_store_perf_ms(uint64_t ticks)
         ? 0U
         : (uint32_t)((ticks * 1000ULL) / frequency);
 }
+#endif
 
 static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t size)
 {
@@ -64,6 +77,12 @@ void infinos_object_store_init(void)
     persistence.remove = NULL;
     persistence.scan = NULL;
     persistence.scan_next = NULL;
+    persistence.scan_next_extent = NULL;
+    persistence.remove_at = NULL;
+    persistence.gc_begin = NULL;
+    persistence.gc_remove_at = NULL;
+    persistence.gc_commit = NULL;
+    persistence.gc_abort = NULL;
     persistence.read = NULL;
     persistence.verify = NULL;
     persistence_enabled = 0;
@@ -86,6 +105,12 @@ infinos_object_store_init_persistent(
     persistence.remove = backend->remove;
     persistence.scan = backend->scan;
     persistence.scan_next = backend->scan_next;
+    persistence.scan_next_extent = backend->scan_next_extent;
+    persistence.remove_at = backend->remove_at;
+    persistence.gc_begin = backend->gc_begin;
+    persistence.gc_remove_at = backend->gc_remove_at;
+    persistence.gc_commit = backend->gc_commit;
+    persistence.gc_abort = backend->gc_abort;
     persistence.read = backend->read;
     persistence.verify = backend->verify;
     persistence_enabled = 1;
@@ -96,9 +121,13 @@ infinos_object_store_init_persistent(
     for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan_next != NULL
-            ? persistence.scan_next(&cursor, id, &size)
-            : persistence.scan(index, id, &size);
+        uint32_t extent_start = 0U;
+        int result = persistence.scan_next_extent != NULL
+            ? persistence.scan_next_extent(
+                &cursor, &extent_start, id, &size)
+            : persistence.scan_next != NULL
+                ? persistence.scan_next(&cursor, id, &size)
+                : persistence.scan(index, id, &size);
 
         if (result == 0) break;
 
@@ -143,8 +172,16 @@ infinos_object_store_put(const void *data, size_t size,
             infinos_object_store_verify(digest);
         if (status != INFINOS_OBJECT_OK)
             return status;
-    } else if (persistence.persist(digest, data, size) != 0) {
-        return INFINOS_OBJECT_IO_ERROR;
+    } else {
+        int persist_result = persistence.persist(digest, data, size);
+
+        if (persist_result == -2) {
+            return INFINOS_OBJECT_CAPACITY;
+        }
+
+        if (persist_result != 0) {
+            return INFINOS_OBJECT_IO_ERROR;
+        }
     }
 
     for (size_t i = 0; i < sizeof(digest); ++i)
@@ -259,15 +296,23 @@ infinos_object_store_remove(const infinos_object_id_t object_id)
 }
 
 infinos_object_status_t
-infinos_object_store_collect(
+infinos_object_store_collect_detailed(
     const infinos_object_id_t *live_ids, size_t live_count,
-    uint32_t *verify_ms, uint32_t *scan_remove_ms)
+    uint32_t *verify_ms, uint32_t *scan_remove_ms,
+    infinos_object_store_gc_timing_t *timing)
 {
     if (verify_ms == NULL || scan_remove_ms == NULL)
         return INFINOS_OBJECT_INVALID;
 
     *verify_ms = 0U;
     *scan_remove_ms = 0U;
+    if (timing != NULL)
+        *timing = (infinos_object_store_gc_timing_t){0};
+
+    uint64_t scan_ticks = 0U;
+    uint64_t match_ticks = 0U;
+    uint64_t remove_ticks = 0U;
+    uint64_t commit_ticks = 0U;
 
     if (live_count != 0U && live_ids == NULL)
         return INFINOS_OBJECT_INVALID;
@@ -296,42 +341,119 @@ infinos_object_store_collect(
     uint64_t scan_remove_start = object_store_perf_ticks();
 
     /*
-     * scan_next advances beyond the physical extent before removal.
-     * The legacy ordinal iterator retains its no-advance rule.
+     * Transactional extent removal stages all bitmap changes and commits
+     * them together. Other backends retain the immediate-removal path.
      */
+    int transactional =
+        persistence.scan_next_extent != NULL &&
+        persistence.gc_begin != NULL &&
+        persistence.gc_remove_at != NULL &&
+        persistence.gc_commit != NULL &&
+        persistence.gc_abort != NULL;
+
+    if (transactional && persistence.gc_begin() != 0)
+        return INFINOS_OBJECT_IO_ERROR;
+
     size_t index = 0U;
+    size_t removed_count = 0U;
     uint32_t cursor = 0U;
+    uint64_t phase_start = 0U;
 
     for (;;) {
         uint8_t id[INFINOS_SHA256_DIGEST_SIZE];
         size_t size = 0U;
-        int result = persistence.scan_next != NULL
-            ? persistence.scan_next(&cursor, id, &size)
-            : persistence.scan(index, id, &size);
+        uint32_t extent_start = 0U;
+        int result;
+        phase_start = object_store_perf_ticks();
 
-        if (result == 0) break;
+        if (persistence.scan_next_extent != NULL) {
+            result = persistence.scan_next_extent(
+                &cursor, &extent_start, id, &size);
+        } else if (persistence.scan_next != NULL) {
+            result = persistence.scan_next(&cursor, id, &size);
+        } else {
+            result = persistence.scan(index, id, &size);
+        }
+        scan_ticks += object_store_perf_ticks() - phase_start;
+
+        if (result == 0)
+            break;
+
         if (result != 1 ||
-            size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE)
+            size > INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE) {
+            if (transactional)
+                persistence.gc_abort();
             return INFINOS_OBJECT_IO_ERROR;
+        }
 
         int live = 0;
-        for (size_t i = 0; i < live_count; ++i) {
+        phase_start = object_store_perf_ticks();
+        for (size_t i = 0U; i < live_count; ++i) {
             if (bytes_equal(id, live_ids[i],
                             INFINOS_SHA256_DIGEST_SIZE)) {
                 live = 1;
                 break;
             }
         }
+        match_ticks += object_store_perf_ticks() - phase_start;
 
         if (live) {
-            if (persistence.scan_next == NULL) {
-                if (index == SIZE_MAX)
+            if (persistence.scan_next_extent == NULL &&
+                persistence.scan_next == NULL) {
+                if (index == SIZE_MAX) {
+                    if (transactional)
+                        persistence.gc_abort();
                     return INFINOS_OBJECT_IO_ERROR;
+                }
                 ++index;
             }
-        } else if (persistence.remove(id) != 0) {
-            return INFINOS_OBJECT_IO_ERROR;
+        } else if (transactional) {
+            phase_start = object_store_perf_ticks();
+            int remove_status =
+                removed_count == SIZE_MAX
+                    ? -1
+                    : persistence.gc_remove_at(extent_start, id);
+            remove_ticks += object_store_perf_ticks() - phase_start;
+
+            if (remove_status != 0) {
+                persistence.gc_abort();
+                return INFINOS_OBJECT_IO_ERROR;
+            }
+            ++removed_count;
+        } else if (
+            persistence.scan_next_extent != NULL &&
+            persistence.remove_at != NULL) {
+            phase_start = object_store_perf_ticks();
+            int remove_status =
+                persistence.remove_at(extent_start, id);
+            remove_ticks += object_store_perf_ticks() - phase_start;
+
+            if (remove_status != 0)
+                return INFINOS_OBJECT_IO_ERROR;
+        } else {
+            phase_start = object_store_perf_ticks();
+            int remove_status = persistence.remove(id);
+            remove_ticks += object_store_perf_ticks() - phase_start;
+
+            if (remove_status != 0)
+                return INFINOS_OBJECT_IO_ERROR;
         }
+    }
+
+    if (transactional) {
+        phase_start = object_store_perf_ticks();
+        int commit_status = persistence.gc_commit();
+        commit_ticks += object_store_perf_ticks() - phase_start;
+
+        if (commit_status != 0)
+            return INFINOS_OBJECT_IO_ERROR;
+    }
+
+    if (timing != NULL) {
+        timing->scan_ms = object_store_perf_ms(scan_ticks);
+        timing->match_ms = object_store_perf_ms(match_ticks);
+        timing->remove_ms = object_store_perf_ms(remove_ticks);
+        timing->commit_ms = object_store_perf_ms(commit_ticks);
     }
 
     *scan_remove_ms =
@@ -339,6 +461,15 @@ infinos_object_store_collect(
             object_store_perf_ticks() - scan_remove_start);
 
     return INFINOS_OBJECT_OK;
+}
+
+infinos_object_status_t
+infinos_object_store_collect(
+    const infinos_object_id_t *live_ids, size_t live_count,
+    uint32_t *verify_ms, uint32_t *scan_remove_ms)
+{
+    return infinos_object_store_collect_detailed(
+        live_ids, live_count, verify_ms, scan_remove_ms, NULL);
 }
 
 size_t infinos_object_store_count(void)

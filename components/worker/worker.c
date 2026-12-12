@@ -630,6 +630,7 @@ microkit_msginfo protected(
     microkit_channel ch __attribute__((unused)),
     microkit_msginfo msginfo)
 {
+
     seL4_Word label = microkit_msginfo_get_label(msginfo);
     seL4_Word count = microkit_msginfo_get_count(msginfo);
 

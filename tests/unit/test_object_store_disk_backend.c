@@ -4,9 +4,10 @@
 
 #include "disk_backend.h"
 #include "disk_format.h"
+#include "sha256.h"
 
 #define FAKE_SECTOR_COUNT \
-    (INFINOS_OBJECT_STORE_DISK_SLOT_COUNT * \
+    (INFIN_DISK_OBJECT_STORE_LEGACY_SLOT_COUNT * \
      INFINOS_OBJECT_STORE_DISK_SECTORS_PER_SLOT)
 
 static uint8_t fake_disk[FAKE_SECTOR_COUNT][512];
@@ -36,7 +37,7 @@ static int fake_read(uint64_t sector, uint8_t buffer[512])
     }
 
     if (sector < INFIN_DISK_OBJECT_STORE_START_SECTOR ||
-        sector >= INFIN_DISK_OBJECT_STORE_END_SECTOR) {
+        sector >= INFIN_DISK_OBJECT_STORE_START_SECTOR + FAKE_SECTOR_COUNT) {
         return -1;
     }
 
@@ -54,7 +55,7 @@ static int fake_read(uint64_t sector, uint8_t buffer[512])
 static int fake_write(uint64_t sector, const uint8_t buffer[512])
 {
     if (sector < INFIN_DISK_OBJECT_STORE_START_SECTOR ||
-        sector >= INFIN_DISK_OBJECT_STORE_END_SECTOR) {
+        sector >= INFIN_DISK_OBJECT_STORE_START_SECTOR + FAKE_SECTOR_COUNT) {
         return -1;
     }
 
@@ -70,6 +71,14 @@ static int fake_write(uint64_t sector, const uint8_t buffer[512])
                sector - INFIN_DISK_OBJECT_STORE_START_SECTOR],
            buffer, 512);
     return 0;
+}
+
+static void test_put_u32_le(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
 }
 
 static void make_id(infinos_object_id_t id, uint8_t value)
@@ -372,6 +381,140 @@ int main(void)
     passed &= check(
         persistence.persist(id, payload, 1U) != 0,
         "reject seventeenth object when full");
+
+
+    /*
+     * Legacy V1 compatibility regression:
+     * the on-disk extension declares 32 slots, while the current
+     * formatter's default geometry remains 16 slots.
+     */
+    memset(fake_disk, 0, sizeof(fake_disk));
+    format_fake_superblock();
+
+    test_put_u32_le(fake_superblock + 60U, 24U);
+    test_put_u32_le(
+        fake_superblock + 68U,
+        infinfs_disk_crc32(fake_superblock + 48U, 20U));
+
+    passed &= check(
+        !infinfs_disk_object_store_extension_validate(fake_superblock),
+        "reject unsupported V1 slot count");
+
+    passed &= check(
+        infinos_object_store_disk_backend_init(
+            fake_read, fake_write,
+            INFIN_DISK_OBJECT_STORE_START_SECTOR,
+            &persistence) != 0,
+        "reject unsupported V1 geometry");
+
+    test_put_u32_le(
+        fake_superblock + 60U,
+        INFIN_DISK_OBJECT_STORE_LEGACY_SLOT_COUNT);
+
+    test_put_u32_le(fake_superblock + 68U, 0U);
+
+    passed &= check(
+        !infinfs_disk_object_store_extension_validate(fake_superblock),
+        "reject invalid legacy V1 extension CRC");
+
+    passed &= check(
+        infinos_object_store_disk_backend_init(
+            fake_read, fake_write,
+            INFIN_DISK_OBJECT_STORE_START_SECTOR,
+            &persistence) != 0,
+        "reject legacy V1 extension with invalid CRC");
+
+    test_put_u32_le(
+        fake_superblock + 68U,
+        infinfs_disk_crc32(fake_superblock + 48U, 20U));
+
+    passed &= check(
+        infinfs_disk_object_store_extension_validate(fake_superblock),
+        "accept legacy V1 32-slot extension");
+
+    int legacy_ready =
+        infinos_object_store_disk_backend_init(
+            fake_read, fake_write,
+            INFIN_DISK_OBJECT_STORE_START_SECTOR,
+            &persistence) == 0;
+
+    passed &= check(
+        legacy_ready,
+        "initialize legacy V1 32-slot backend");
+
+    if (legacy_ready) {
+        int fillers_written = 1;
+
+        /* Occupy slots 0 through 19. */
+        for (uint8_t i = 0U; i < 20U; ++i) {
+            make_id(id, (uint8_t)(0x20U + i));
+
+            if (persistence.persist(id, payload, 1U) != 0) {
+                fillers_written = 0;
+                break;
+            }
+        }
+
+        passed &= check(
+            fillers_written,
+            "fill first twenty legacy V1 slots");
+
+        /* Hash the actual payload so disk verification is meaningful. */
+        infinos_sha256_context_t hash;
+        infinos_sha256_init(&hash);
+        infinos_sha256_update(&hash, payload, 777U);
+        infinos_sha256_final(&hash, id);
+
+        int target_written =
+            fillers_written &&
+            persistence.persist(id, payload, 777U) == 0;
+
+        passed &= check(
+            target_written,
+            "persist object into legacy V1 slot 20");
+
+        if (target_written) {
+            infinos_object_id_t found_id;
+            size_t found_size = 0U;
+
+            passed &= check(
+                persistence.scan(20U, found_id, &found_size) == 1 &&
+                memcmp(found_id, id, sizeof(id)) == 0 &&
+                found_size == 777U,
+                "discover object in legacy V1 slot 20");
+
+            memset(recovered, 0, sizeof(recovered));
+            loaded_size = 0U;
+
+            passed &= check(
+                persistence.load(
+                    20U, loaded_id, recovered,
+                    sizeof(recovered), &loaded_size) == 1 &&
+                loaded_size == 777U &&
+                memcmp(loaded_id, id, sizeof(id)) == 0 &&
+                memcmp(recovered, payload, 777U) == 0,
+                "load object from legacy V1 slot 20");
+
+            memset(recovered, 0, sizeof(recovered));
+
+            passed &= check(
+                persistence.read(id, 13U, recovered, 37U) == 0 &&
+                memcmp(recovered, payload + 13U, 37U) == 0,
+                "read object from legacy V1 slot 20");
+
+            passed &= check(
+                persistence.verify(id) == INFINOS_OBJECT_OK,
+                "verify SHA-256 of legacy V1 slot 20");
+
+            passed &= check(
+                persistence.remove(id) == 0,
+                "remove object from legacy V1 slot 20");
+
+            passed &= check(
+                persistence.scan(20U, found_id, &found_size) == 0,
+                "confirm legacy V1 slot 20 is empty");
+        }
+    }
 
     printf("\n%s: object store disk backend tests\n",
            passed ? "PASS" : "FAIL");

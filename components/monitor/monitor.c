@@ -31,6 +31,7 @@ static uint64_t read_physical_counter(void)
     return value;
 }
 
+#if defined(CONFIG_BENCHMARK_TRACK_UTILISATION)
 static void debug_put_u64(const char *label, uint64_t value)
 {
     microkit_dbg_puts(label);
@@ -38,6 +39,7 @@ static void debug_put_u64(const char *label, uint64_t value)
     microkit_dbg_put32((uint32_t)value);
     microkit_dbg_puts("\\n");
 }
+#endif
 
 static uint32_t object_id_is_zero(const uint64_t id[4])
 {

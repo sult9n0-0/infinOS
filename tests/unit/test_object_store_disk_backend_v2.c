@@ -13,6 +13,7 @@
 #define BITMAP_BYTES ((INFINOS_OBJECT_STORE_V2_DATA_SECTORS + 7U) / 8U)
 #define CRC_OFFSET 24U
 
+#ifndef INFINOS_V2_BACKEND_HELPERS_ONLY
 static uint32_t test_crc32(const uint8_t *data, size_t size)
 {
     uint32_t crc = 0xFFFFFFFFU;
@@ -26,10 +27,13 @@ static uint32_t test_crc32(const uint8_t *data, size_t size)
     return ~crc;
 }
 
+#endif
+
 static uint8_t disk[SECTORS][512];
 static uint8_t superblock[512];
 static int writes_before_failure = -1;
 static int writes_until_one_shot_failure = -1;
+static unsigned successful_write_count;
 static int arm_read_failure_after_writes = 0;
 static int fail_next_read = 0;
 
@@ -91,9 +95,11 @@ static int write_sector(uint64_t sector, const uint8_t buffer[512])
 
     memcpy(disk[sector - INFIN_DISK_OBJECT_STORE_START_SECTOR],
            buffer, 512);
+    ++successful_write_count;
     return 0;
 }
 
+#ifndef INFINOS_V2_BACKEND_HELPERS_ONLY
 static void make_id(infinos_object_id_t id, unsigned value)
 {
     for (unsigned i = 0; i < sizeof(infinos_object_id_t); ++i) {
@@ -101,6 +107,9 @@ static void make_id(infinos_object_id_t id, unsigned value)
     }
 }
 
+#endif
+
+#ifndef INFINOS_V2_BACKEND_HELPERS_ONLY
 int main(void)
 {
     infinos_object_store_persistence_t persistence;
@@ -505,6 +514,115 @@ integration_done:
 
 
     /*
+     * Verify transactional GC staging, rollback, and durable commit.
+     */
+    {
+        infinos_object_id_t gc_ids[2];
+        uint8_t gc_payload[73];
+
+        for (unsigned i = 0U; i < sizeof(gc_payload); ++i)
+            gc_payload[i] = (uint8_t)(0xC0U + i);
+
+        make_id(gc_ids[0], 210U);
+        make_id(gc_ids[1], 211U);
+
+        failures += !check(
+            persistence.persist(gc_ids[0], gc_payload,
+                                sizeof(gc_payload)) == 0 &&
+            persistence.persist(gc_ids[1], gc_payload,
+                                sizeof(gc_payload)) == 0,
+            "persist transactional GC objects");
+
+        failures += !check(
+            persistence.gc_begin != NULL &&
+            persistence.gc_remove_at != NULL &&
+            persistence.gc_commit != NULL &&
+            persistence.gc_abort != NULL &&
+            persistence.scan_next_extent != NULL,
+            "expose transactional GC callbacks");
+
+        if (persistence.gc_begin != NULL &&
+            persistence.gc_remove_at != NULL &&
+            persistence.gc_commit != NULL &&
+            persistence.gc_abort != NULL &&
+            persistence.scan_next_extent != NULL) {
+            uint32_t cursor = 0U;
+            uint32_t extent0 = UINT32_MAX;
+            uint32_t extent1 = UINT32_MAX;
+            size_t object_size = 0U;
+            infinos_object_id_t found_id;
+
+            int found0 = 0;
+            int found1 = 0;
+
+            uint32_t current_extent = UINT32_MAX;
+
+            while (persistence.scan_next_extent(
+                       &cursor, &current_extent, found_id,
+                       &object_size) == 1) {
+                if (memcmp(found_id, gc_ids[0],
+                           sizeof(found_id)) == 0) {
+                    extent0 = current_extent;
+                    found0 = 1;
+                } else if (memcmp(found_id, gc_ids[1],
+                                  sizeof(found_id)) == 0) {
+                    extent1 = current_extent;
+                    found1 = 1;
+                }
+
+                if (found0 && found1)
+                    break;
+            }
+
+            failures += !check(
+                found0 && found1 && extent0 != UINT32_MAX &&
+                extent1 != UINT32_MAX,
+                "locate transactional GC extents");
+
+            if (found0 && found1) {
+                failures += !check(
+                    persistence.gc_begin() == 0 &&
+                    persistence.gc_remove_at(extent0, gc_ids[0]) == 0 &&
+                    persistence.gc_remove_at(extent1, gc_ids[1]) == 0,
+                    "stage multiple GC removals");
+
+                writes_before_failure = 0;
+                int failed_commit = persistence.gc_commit();
+                writes_before_failure = -1;
+
+                failures += !check(
+                    failed_commit != 0,
+                    "reject failed transactional bitmap commit");
+
+                failures += !check(
+                    infinos_object_store_disk_backend_init(
+                        read_sector, write_sector,
+                        INFIN_DISK_OBJECT_STORE_START_SECTOR,
+                        &persistence) == 0 &&
+                    persistence.read(gc_ids[0], 0U, recovered, 1U) == 0 &&
+                    persistence.read(gc_ids[1], 0U, recovered, 1U) == 0,
+                    "recover both objects after failed GC commit");
+
+                failures += !check(
+                    persistence.gc_begin() == 0 &&
+                    persistence.gc_remove_at(extent0, gc_ids[0]) == 0 &&
+                    persistence.gc_remove_at(extent1, gc_ids[1]) == 0 &&
+                    persistence.gc_commit() == 0,
+                    "commit batched GC removals");
+
+                failures += !check(
+                    infinos_object_store_disk_backend_init(
+                        read_sector, write_sector,
+                        INFIN_DISK_OBJECT_STORE_START_SECTOR,
+                        &persistence) == 0 &&
+                    persistence.read(gc_ids[0], 0U, recovered, 1U) != 0 &&
+                    persistence.read(gc_ids[1], 0U, recovered, 1U) != 0,
+                    "recover committed GC deletions");
+            }
+        }
+    }
+
+    /*
      * Verify that payload corruption is detected and restoration succeeds.
      */
     {
@@ -581,3 +699,4 @@ done:
     printf("V2 failures: %d\n", failures);
     return failures != 0;
 }
+#endif

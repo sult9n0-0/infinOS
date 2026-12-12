@@ -215,10 +215,13 @@ $(BUILD_DIR)/test_object_store_disk_backend: tests/unit/test_object_store_disk_b
 $(BUILD_DIR)/test_object_store_disk_backend_v2: tests/unit/test_object_store_disk_backend_v2.c components/object_store/object_store.c components/object_store/sha256.c components/object_store/disk_backend.c components/object_store/disk_backend_v2.c components/object_store/disk_backend_v2.h components/object_store/disk_backend.h components/filesystem/disk_format.c components/filesystem/disk_format.h interfaces/object_store.h interfaces/sha256.h interfaces/disk_layout.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces -Icomponents/object_store -Icomponents/filesystem components/filesystem/disk_format.c components/object_store/sha256.c components/object_store/object_store.c components/object_store/disk_backend.c components/object_store/disk_backend_v2.c tests/unit/test_object_store_disk_backend_v2.c -o $@
 
+$(BUILD_DIR)/test_object_store_disk_core_v2: tests/unit/test_object_store_disk_core_v2.c tests/unit/test_object_store_disk_backend_v2.c components/object_store/object_store_disk_core.c components/object_store/sha256.c components/object_store/disk_backend.c components/object_store/disk_backend_v2.c components/filesystem/disk_format.c | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -DINFINOS_OBJECT_STORE_HOST_TEST -Iinterfaces -Icomponents/object_store -Icomponents/filesystem -Itests/unit components/filesystem/disk_format.c components/object_store/sha256.c components/object_store/object_store_disk_core.c components/object_store/disk_backend.c components/object_store/disk_backend_v2.c tests/unit/test_object_store_disk_core_v2.c -o $@
+
 $(BUILD_DIR)/test_object_store: tests/unit/test_object_store.c components/object_store/object_store.c components/object_store/sha256.c interfaces/object_store.h interfaces/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Iinterfaces components/object_store/sha256.c components/object_store/object_store.c tests/unit/test_object_store.c -o $@
 
-test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BUILD_DIR)/test_filesystem_disk_bitmap $(BUILD_DIR)/test_filesystem_disk_io $(BUILD_DIR)/test_filesystem_disk_mount $(BUILD_DIR)/test_filesystem_disk_commit $(BUILD_DIR)/test_filesystem_disk_formatter $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store $(BUILD_DIR)/test_object_store_disk_backend $(BUILD_DIR)/test_object_store_disk_backend_v2 test-security $(BUILD_DIR)/test_cache interfaces/disk_layout.h
+test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BUILD_DIR)/test_filesystem_disk_bitmap $(BUILD_DIR)/test_filesystem_disk_io $(BUILD_DIR)/test_filesystem_disk_mount $(BUILD_DIR)/test_filesystem_disk_commit $(BUILD_DIR)/test_filesystem_disk_formatter $(BUILD_DIR)/test_task_result $(BUILD_DIR)/test_task_dag $(BUILD_DIR)/test_task_queue $(BUILD_DIR)/test_task_validation $(BUILD_DIR)/test_sha256 $(BUILD_DIR)/test_object_store $(BUILD_DIR)/test_object_store_disk_backend $(BUILD_DIR)/test_object_store_disk_backend_v2 $(BUILD_DIR)/test_object_store_disk_core_v2 test-security $(BUILD_DIR)/test_cache interfaces/disk_layout.h
 	./$(BUILD_DIR)/test_filesystem
 	./$(BUILD_DIR)/test_filesystem_disk_format
 	./$(BUILD_DIR)/test_filesystem_disk_bitmap
@@ -235,6 +238,7 @@ test: $(BUILD_DIR)/test_filesystem $(BUILD_DIR)/test_filesystem_disk_format $(BU
 	./$(BUILD_DIR)/test_object_store
 	./$(BUILD_DIR)/test_object_store_disk_backend
 	./$(BUILD_DIR)/test_object_store_disk_backend_v2
+	./$(BUILD_DIR)/test_object_store_disk_core_v2
 
 
 test-security:

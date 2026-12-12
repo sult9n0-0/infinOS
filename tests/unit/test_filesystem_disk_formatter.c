@@ -282,6 +282,27 @@ int main(void)
         infinfs_disk_probe(&disk) == INFINFS_DISK_PROBE_FORMATTED,
         "probe identifies healthy formatted volume");
 
+    /*
+     * A valid V2 Object Store extension must also probe as formatted.
+     * Preserve and restore the in-memory superblock around this check.
+     */
+    uint8_t saved_superblock[INFINFS_DISK_SECTOR_SIZE];
+    memcpy(saved_superblock, memory_disk, sizeof(saved_superblock));
+
+    failures += !check(
+        infinfs_disk_object_store_extension_v2_encode(memory_disk),
+        "encode V2 Object Store extension");
+
+    failures += !check(
+        infinfs_disk_object_store_extension_v2_validate(memory_disk),
+        "validate V2 Object Store extension");
+
+    failures += !check(
+        infinfs_disk_probe(&disk) == INFINFS_DISK_PROBE_FORMATTED,
+        "probe accepts healthy V2 formatted volume");
+
+    memcpy(memory_disk, saved_superblock, sizeof(saved_superblock));
+
     uint32_t corrupt_offset =
         INFINFS_DISK_METADATA_START * INFINFS_DISK_SECTOR_SIZE + 8U;
     uint8_t saved_byte = memory_disk[corrupt_offset];

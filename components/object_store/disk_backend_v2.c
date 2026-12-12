@@ -16,12 +16,22 @@
 
 static infinos_object_store_sector_read_fn v2_read;
 static infinos_object_store_sector_write_fn v2_write;
+static infinos_object_store_sector_read_many_fn v2_read_many;
+static infinos_object_store_sector_write_many_fn v2_write_many;
 static uint64_t v2_start;
+static uint8_t v2_payload_buffer[
+    INFINOS_OBJECT_STORE_MAX_OBJECT_SIZE];
 static uint8_t v2_bitmap[V2_BITMAP_BYTES];
 static uint8_t v2_header_bitmap[V2_BITMAP_BYTES];
 static uint32_t v2_generation;
 static unsigned v2_active_copy;
 static int v2_failed;
+
+static uint8_t v2_gc_previous_bitmap[V2_BITMAP_BYTES];
+static uint8_t v2_gc_previous_headers[V2_BITMAP_BYTES];
+static uint32_t v2_gc_previous_generation;
+static unsigned v2_gc_previous_active_copy;
+static int v2_gc_active;
 
 static uint32_t v2_crc32(const uint8_t *data, size_t size)
 {
@@ -61,6 +71,31 @@ static uint64_t v2_data_sector(uint32_t index)
            index;
 }
 
+static int v2_write_payload(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *buffer)
+{
+    if (buffer == NULL || sector_count == 0U) {
+        return -1;
+    }
+
+    if (v2_write_many != NULL) {
+        return v2_write_many(
+            first_sector, sector_count, buffer);
+    }
+
+    for (uint32_t i = 0U; i < sector_count; ++i) {
+        if (v2_write(
+                first_sector + i,
+                buffer + (size_t)i * 512U) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
 static int v2_bit_get(uint32_t index)
 {
     return (v2_bitmap[index >> 3] >> (index & 7U)) & 1U;
@@ -95,10 +130,21 @@ static int v2_load_copy(
     uint64_t sector = v2_start +
         copy * INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS;
 
-    for (unsigned i = 0U;
-         i < INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS; ++i) {
-        if (v2_read(sector + i, buffer + i * 512U) != 0) {
+    if (v2_read_many != NULL) {
+        if (v2_read_many(
+                sector,
+                INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS,
+                buffer) != 0) {
             return 0;
+        }
+    } else {
+        for (unsigned i = 0U;
+             i < INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS; ++i) {
+            if (v2_read(
+                    sector + i,
+                    buffer + i * 512U) != 0) {
+                return 0;
+            }
         }
     }
 
@@ -188,22 +234,20 @@ static int v2_recover_bitmap(void)
     return 1;
 }
 
-static int v2_commit_bitmap(void)
+static int v2_commit_bitmap_from(
+    const uint8_t previous_bitmap[V2_BITMAP_BYTES],
+    const uint8_t previous_headers[V2_BITMAP_BYTES],
+    uint32_t previous_generation)
 {
     uint8_t buffer[V2_COPY_BYTES];
     uint8_t expected_bitmap[V2_BITMAP_BYTES];
     uint8_t expected_headers[V2_BITMAP_BYTES];
     unsigned target = 1U - v2_active_copy;
-    uint32_t previous_generation = v2_generation;
-    uint8_t previous_bitmap[V2_BITMAP_BYTES];
-    uint8_t previous_headers[V2_BITMAP_BYTES];
 
-    if (v2_failed) {
+    if (v2_failed || previous_bitmap == NULL ||
+        previous_headers == NULL) {
         return 0;
     }
-
-    memcpy(previous_bitmap, v2_bitmap, sizeof(previous_bitmap));
-    memcpy(previous_headers, v2_header_bitmap, sizeof(previous_headers));
 
     if (v2_generation == UINT32_MAX) {
         v2_failed = 1;
@@ -235,10 +279,19 @@ static int v2_commit_bitmap(void)
     uint64_t sector = v2_start +
         target * INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS;
 
-    for (unsigned i = 0U;
-         i < INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS; ++i) {
-        if (v2_write(sector + i, buffer + i * 512U) != 0) {
-            break;
+    if (v2_write_many != NULL) {
+        (void)v2_write_many(
+            sector,
+            INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS,
+            buffer);
+    } else {
+        for (unsigned i = 0U;
+             i < INFINOS_OBJECT_STORE_V2_BITMAP_SECTORS; ++i) {
+            if (v2_write(
+                    sector + i,
+                    buffer + i * 512U) != 0) {
+                break;
+            }
         }
     }
 
@@ -273,9 +326,9 @@ static int v2_commit_bitmap(void)
 
         if (v2_generation == previous_generation &&
             memcmp(v2_bitmap, previous_bitmap,
-                   sizeof(previous_bitmap)) == 0 &&
+                   V2_BITMAP_BYTES) == 0 &&
             memcmp(v2_header_bitmap, previous_headers,
-                   sizeof(previous_headers)) == 0) {
+                   V2_BITMAP_BYTES) == 0) {
             /* The previous durable state is known and can be rolled back. */
             return 0;
         }
@@ -283,6 +336,23 @@ static int v2_commit_bitmap(void)
 
     v2_failed = 1;
     return 0;
+}
+
+/*
+ * Compatibility wrapper for existing non-transactional callers.
+ * GC will use v2_commit_bitmap_from() with its pre-mutation snapshot.
+ */
+static int v2_commit_bitmap(void)
+{
+    uint8_t previous_bitmap[V2_BITMAP_BYTES];
+    uint8_t previous_headers[V2_BITMAP_BYTES];
+
+    memcpy(previous_bitmap, v2_bitmap, sizeof(previous_bitmap));
+    memcpy(previous_headers, v2_header_bitmap,
+           sizeof(previous_headers));
+
+    return v2_commit_bitmap_from(
+        previous_bitmap, previous_headers, v2_generation);
 }
 
 static int v2_header_bit_get(uint32_t index)
@@ -498,8 +568,9 @@ static int v2_scan_objects(
  * do not share iterator state. Advancing past the entire validated
  * extent also makes removal of the returned object safe.
  */
-static int v2_scan_next(
+static int v2_scan_next_extent(
     uint32_t *sector_cursor,
+    uint32_t *extent_start,
     infinos_object_id_t object_id,
     size_t *size)
 {
@@ -538,6 +609,9 @@ static int v2_scan_next(
 
         *sector_cursor = index + extent_sectors;
 
+        if (extent_start != NULL)
+            *extent_start = index;
+
         if (object_id != NULL) {
             memcpy(object_id, id, sizeof(id));
         }
@@ -551,6 +625,15 @@ static int v2_scan_next(
 
     *sector_cursor = INFINOS_OBJECT_STORE_V2_DATA_SECTORS;
     return 0;
+}
+
+static int v2_scan_next(
+    uint32_t *sector_cursor,
+    infinos_object_id_t object_id,
+    size_t *size)
+{
+    return v2_scan_next_extent(
+        sector_cursor, NULL, object_id, size);
 }
 
 static void v2_write_header(
@@ -723,8 +806,11 @@ static int v2_persist_object(
         }
     }
 
-    if (!v2_find_free_extent(needed, &first) ||
-        !v2_reserve_extent(first, needed)) {
+    if (!v2_find_free_extent(needed, &first)) {
+        return -2;
+    }
+
+    if (!v2_reserve_extent(first, needed)) {
         return -1;
     }
 
@@ -735,21 +821,18 @@ static int v2_persist_object(
         return -1;
     }
 
-    size_t remaining = size;
-    const uint8_t *source = data;
+    uint32_t payload_sectors = needed - 1U;
+    size_t payload_bytes = (size_t)payload_sectors * 512U;
 
-    for (uint32_t i = 1U; i < needed; ++i) {
-        memset(sector, 0, sizeof(sector));
-        size_t chunk = remaining > 512U ? 512U : remaining;
-        memcpy(sector, source, chunk);
+    memset(v2_payload_buffer, 0, payload_bytes);
+    memcpy(v2_payload_buffer, data, size);
 
-        if (v2_write(v2_data_sector(first + i), sector) != 0) {
-            v2_release_extent(first, needed);
-            return -1;
-        }
-
-        source += chunk;
-        remaining -= chunk;
+    if (v2_write_payload(
+            v2_data_sector(first + 1U),
+            payload_sectors,
+            v2_payload_buffer) != 0) {
+        v2_release_extent(first, needed);
+        return -1;
     }
 
     uint8_t header[512];
@@ -769,6 +852,136 @@ static int v2_persist_object(
     }
 
     return 0;
+}
+
+static int v2_remove_at(
+    uint32_t index,
+    const infinos_object_id_t object_id)
+{
+    if (v2_failed || object_id == NULL ||
+        index >= INFINOS_OBJECT_STORE_V2_DATA_SECTORS ||
+        !v2_header_bit_get(index)) {
+        return -1;
+    }
+
+    uint8_t header[512];
+    uint32_t size = 0U;
+    uint32_t sectors = 0U;
+    infinos_object_id_t stored_id;
+
+    if (!v2_read_header(
+            index, header, &size, &sectors, stored_id) ||
+        memcmp(stored_id, object_id, sizeof(stored_id)) != 0) {
+        return -1;
+    }
+
+    v2_header_bit_set(index, 0);
+
+    for (uint32_t i = 0U; i < sectors; ++i)
+        v2_bit_set(index + i, 0);
+
+    if (!v2_commit_bitmap()) {
+        v2_header_bit_set(index, 1);
+
+        for (uint32_t i = 0U; i < sectors; ++i)
+            v2_bit_set(index + i, 1);
+
+        return -1;
+    }
+
+    memset(header, 0, sizeof(header));
+    (void)v2_write(v2_data_sector(index), header);
+
+    return 0;
+}
+
+static int v2_gc_begin(void)
+{
+    if (v2_failed || v2_gc_active)
+        return -1;
+
+    memcpy(v2_gc_previous_bitmap, v2_bitmap,
+           sizeof(v2_gc_previous_bitmap));
+    memcpy(v2_gc_previous_headers, v2_header_bitmap,
+           sizeof(v2_gc_previous_headers));
+
+    v2_gc_previous_generation = v2_generation;
+    v2_gc_previous_active_copy = v2_active_copy;
+    v2_gc_active = 1;
+
+    return 0;
+}
+
+static int v2_gc_remove_at(
+    uint32_t index,
+    const infinos_object_id_t object_id)
+{
+    if (v2_failed || !v2_gc_active || object_id == NULL ||
+        index >= INFINOS_OBJECT_STORE_V2_DATA_SECTORS ||
+        !v2_header_bit_get(index)) {
+        return -1;
+    }
+
+    uint8_t header[512];
+    uint32_t size = 0U;
+    uint32_t sectors = 0U;
+    infinos_object_id_t stored_id;
+
+    if (!v2_read_header(index, header, &size, &sectors, stored_id) ||
+        memcmp(stored_id, object_id, sizeof(stored_id)) != 0) {
+        return -1;
+    }
+
+    v2_header_bit_set(index, 0);
+
+    for (uint32_t i = 0U; i < sectors; ++i)
+        v2_bit_set(index + i, 0);
+
+    return 0;
+}
+
+static int v2_gc_commit(void)
+{
+    if (!v2_gc_active)
+        return -1;
+
+    if (v2_failed) {
+        v2_gc_active = 0;
+        return -1;
+    }
+
+    int result = v2_commit_bitmap_from(
+        v2_gc_previous_bitmap,
+        v2_gc_previous_headers,
+        v2_gc_previous_generation);
+
+    if (!result) {
+        memcpy(v2_bitmap, v2_gc_previous_bitmap,
+               sizeof(v2_bitmap));
+        memcpy(v2_header_bitmap, v2_gc_previous_headers,
+               sizeof(v2_header_bitmap));
+
+        v2_generation = v2_gc_previous_generation;
+        v2_active_copy = v2_gc_previous_active_copy;
+    }
+
+    v2_gc_active = 0;
+    return result ? 0 : -1;
+}
+
+static void v2_gc_abort(void)
+{
+    if (!v2_gc_active)
+        return;
+
+    memcpy(v2_bitmap, v2_gc_previous_bitmap,
+           sizeof(v2_bitmap));
+    memcpy(v2_header_bitmap, v2_gc_previous_headers,
+           sizeof(v2_header_bitmap));
+
+    v2_generation = v2_gc_previous_generation;
+    v2_active_copy = v2_gc_previous_active_copy;
+    v2_gc_active = 0;
 }
 
 static int v2_remove_object(
@@ -796,33 +1009,17 @@ static int v2_remove_object(
             continue;
         }
 
-        v2_header_bit_set(index, 0);
-
-        for (uint32_t i = 0U; i < sectors; ++i) {
-            v2_bit_set(index + i, 0);
-        }
-
-        if (!v2_commit_bitmap()) {
-            v2_header_bit_set(index, 1);
-
-            for (uint32_t i = 0U; i < sectors; ++i) {
-                v2_bit_set(index + i, 1);
-            }
-
-            return -1;
-        }
-
-        memset(header, 0, sizeof(header));
-        (void)v2_write(v2_data_sector(index), header);
-        return 0;
+        return v2_remove_at(index, object_id);
     }
 
     return -1;
 }
 
-int infinos_object_store_disk_backend_v2_init(
+int infinos_object_store_disk_backend_v2_init_with_batch_io(
     infinos_object_store_sector_read_fn read_sector,
     infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_read_many_fn read_many,
+    infinos_object_store_sector_write_many_fn write_many,
     uint64_t start_sector,
     infinos_object_store_persistence_t *persistence)
 {
@@ -836,8 +1033,11 @@ int infinos_object_store_disk_backend_v2_init(
     }
 
     v2_failed = 1;
+    v2_gc_active = 0;
     v2_read = read_sector;
     v2_write = write_sector;
+    v2_read_many = read_many;
+    v2_write_many = write_many;
     v2_start = start_sector;
 
     if (v2_read(INFINFS_DISK_SUPERBLOCK_SECTOR, sector) != 0 ||
@@ -888,10 +1088,39 @@ int infinos_object_store_disk_backend_v2_init(
     persistence->remove = v2_remove_object;
     persistence->scan = v2_scan_objects;
     persistence->scan_next = v2_scan_next;
+    persistence->scan_next_extent = v2_scan_next_extent;
+    persistence->remove_at = v2_remove_at;
+    persistence->gc_begin = v2_gc_begin;
+    persistence->gc_remove_at = v2_gc_remove_at;
+    persistence->gc_commit = v2_gc_commit;
+    persistence->gc_abort = v2_gc_abort;
     persistence->read = v2_read_object;
     persistence->verify = v2_verify_object;
 
     return 0;
+}
+
+int infinos_object_store_disk_backend_v2_init_with_batch(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_write_many_fn write_many,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence)
+{
+    return infinos_object_store_disk_backend_v2_init_with_batch_io(
+        read_sector, write_sector, NULL, write_many,
+        start_sector, persistence);
+}
+
+int infinos_object_store_disk_backend_v2_init(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence)
+{
+    return infinos_object_store_disk_backend_v2_init_with_batch(
+        read_sector, write_sector, NULL,
+        start_sector, persistence);
 }
 
 int infinos_object_store_disk_backend_v2_initialize_empty(
@@ -909,6 +1138,8 @@ int infinos_object_store_disk_backend_v2_initialize_empty(
 
     v2_read = read_sector;
     v2_write = write_sector;
+    v2_read_many = NULL;
+    v2_write_many = NULL;
     v2_start = start_sector;
 
     if (v2_read(INFINFS_DISK_SUPERBLOCK_SECTOR, sector) != 0 ||

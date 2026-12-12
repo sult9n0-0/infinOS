@@ -20,6 +20,16 @@ typedef int (*infinos_object_store_sector_read_fn)(
 typedef int (*infinos_object_store_sector_write_fn)(
     uint64_t sector, const uint8_t buffer[512]);
 
+typedef int (*infinos_object_store_sector_write_many_fn)(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    const uint8_t *buffer);
+
+typedef int (*infinos_object_store_sector_read_many_fn)(
+    uint64_t first_sector,
+    uint32_t sector_count,
+    uint8_t *buffer);
+
 /*
  * Configure a sector-backed persistence provider.
  * No sectors are accessed by this function.
@@ -27,6 +37,21 @@ typedef int (*infinos_object_store_sector_write_fn)(
 int infinos_object_store_disk_backend_init(
     infinos_object_store_sector_read_fn read_sector,
     infinos_object_store_sector_write_fn write_sector,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence);
+
+int infinos_object_store_disk_backend_init_with_batch(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_write_many_fn write_many,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence);
+
+int infinos_object_store_disk_backend_init_with_batch_io(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_read_many_fn read_many,
+    infinos_object_store_sector_write_many_fn write_many,
     uint64_t start_sector,
     infinos_object_store_persistence_t *persistence);
 

@@ -28,4 +28,19 @@ int infinos_object_store_disk_backend_v2_init(
     uint64_t start_sector,
     infinos_object_store_persistence_t *persistence);
 
+int infinos_object_store_disk_backend_v2_init_with_batch(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_write_many_fn write_many,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence);
+
+int infinos_object_store_disk_backend_v2_init_with_batch_io(
+    infinos_object_store_sector_read_fn read_sector,
+    infinos_object_store_sector_write_fn write_sector,
+    infinos_object_store_sector_read_many_fn read_many,
+    infinos_object_store_sector_write_many_fn write_many,
+    uint64_t start_sector,
+    infinos_object_store_persistence_t *persistence);
+
 #endif

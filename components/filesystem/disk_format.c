@@ -122,13 +122,15 @@ int infinfs_disk_object_store_extension_validate(
         get_u32_le(sector + 48U) != INFINFS_DISK_EXTENSION_MAGIC ||
         get_u32_le(sector + 52U) != INFINFS_DISK_EXTENSION_VERSION ||
         get_u32_le(sector + 56U) != INFIN_DISK_OBJECT_STORE_START_SECTOR ||
-        get_u32_le(sector + 60U) != INFIN_DISK_OBJECT_STORE_SLOT_COUNT ||
         get_u32_le(sector + 64U) != INFIN_DISK_OBJECT_STORE_SECTORS_PER_SLOT ||
         get_u32_le(sector + 68U) != infinfs_disk_crc32(sector + 48U, 20U)) {
         return 0;
     }
 
-    return 1;
+    uint32_t slot_count = get_u32_le(sector + 60U);
+
+    return slot_count == INFIN_DISK_OBJECT_STORE_SLOT_COUNT ||
+           slot_count == INFIN_DISK_OBJECT_STORE_LEGACY_SLOT_COUNT;
 }
 
 
